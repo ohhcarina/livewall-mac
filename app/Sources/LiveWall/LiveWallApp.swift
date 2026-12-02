@@ -72,9 +72,9 @@ struct LiveWallCommands: Commands {
         }
         CommandGroup(before: .toolbar) {
             // a picker, so the menu ticks the current view
-            Picker("显示", selection: Binding(get: { project?.viewMode ?? .lockScreen }, set: { project?.viewMode = $0 })) {
-                Text("锁屏预览").tag(Project.ViewMode.lockScreen).keyboardShortcut("1")
-                Text("视频").tag(Project.ViewMode.source).keyboardShortcut("2")
+            Picker("显示", selection: Binding(get: { project?.viewMode ?? .source }, set: { project?.viewMode = $0 })) {
+                Text("视频").tag(Project.ViewMode.source).keyboardShortcut("1")
+                Text("壁纸").tag(Project.ViewMode.lockScreen).keyboardShortcut("2")
             }
             .pickerStyle(.inline)
             .labelsHidden()
@@ -88,18 +88,27 @@ struct LiveWallCommands: Commands {
                 if project.viewMode == .lockScreen { project.wake() } else { project.togglePlay() }
             }
             .disabled(!loaded)
-            Button("上一帧（←）", systemImage: "backward.frame") { project?.viewMode = .source; project?.step(frames: -1) }
+            Button("上一帧（←）", systemImage: "backward.frame") { project?.stepFrame(-1) }
                 .disabled(!loaded)
-            Button("下一帧（→）", systemImage: "forward.frame") { project?.viewMode = .source; project?.step(frames: 1) }
-                .disabled(!loaded)
-            Divider()
-            Button("将起点设在这里（I）", systemImage: "arrow.right.to.line") { project?.setStartToPlayhead() }
-                .disabled(!loaded)
-            Button("将封面设在这里（O）", systemImage: "arrow.left.to.line") { project?.setEndToPlayhead() }
+            Button("下一帧（→）", systemImage: "forward.frame") { project?.stepFrame(1) }
                 .disabled(!loaded)
             Divider()
-            Button("回到最顺的起点", systemImage: "arrow.uturn.backward") { project?.useSmoothestStart() }
-                .disabled(!loaded || project?.startIsAuto != false)
+            // 视频: the kept part's ends at the play head; 壁纸: the start or the cover at the previewed frame
+            let trimming = project?.viewMode == .source
+            Button(trimming ? "将裁剪起点设在这里（I）" : "将起点设在预览的帧（I）", systemImage: "arrow.right.to.line") {
+                project?.markIn()
+            }
+            .disabled(!loaded || !(trimming || project?.previewTime != nil))
+            Button(trimming ? "将裁剪终点设在这里（O）" : "将封面设在预览的帧（O）", systemImage: "arrow.left.to.line") {
+                project?.markOut()
+            }
+            .disabled(!loaded || !(trimming || project?.previewTime != nil))
+            Divider()
+            Button(project?.smoothStart == nil ? "找最顺的起点" : "回到最顺的起点",
+                   systemImage: project?.smoothStart == nil ? "sparkle.magnifyingglass" : "arrow.uturn.backward") {
+                project?.findSmoothestStart()
+            }
+            .disabled(!loaded || project?.searching != nil || project?.isAtSmoothStart == true)
         }
     }
 }

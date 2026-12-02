@@ -28,9 +28,10 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: realSDK
         ),
-        // SwiftUI bits the app uses (glass fallbacks, the bare video view)
+        // SwiftUI bits the app uses (glass fallbacks, the bare video view, the lock-screen preview, the fit demo)
         .target(
             name: "SharedUI",
+            dependencies: ["LiveWallCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(

@@ -41,6 +41,9 @@ public struct WallpaperRecipe {
     /// screen draws the video about 0.17% smaller than the cover (research-notes 一.2, rounds 29-31 recordings), so sharp
     /// static detail near the edges steps about 1.3 px at hand-off; 1 = off. Rounded to whole source pixels per side.
     public var videoZoom = 1.0
+    /// Fit the whole picture on a canvas of `aspect` with a blurred fill around it (`FitFill`); nil = `mode` as above.
+    /// Set, it replaces `mode` and `focus` (`area` still says which part of the source is the picture).
+    public var fitFill: FitFill?
 
     public init(sourceTimes: [Double], aspect: Double) {
         self.sourceTimes = sourceTimes
@@ -79,24 +82,31 @@ public enum WallpaperBuilder {
         }
         // Display P3 sources are already in the target space; HDR ones are decoded as BT.709 SDR
         let convertColor = source.sourceColor != .displayP3
-        let plan = Reframe.plan(sourceSize: source.size, aspect: recipe.aspect, mode: recipe.mode, focus: recipe.focus,
-                                area: recipe.area, maxVideoLongSide: recipe.maxVideoLongSide)
+        let plan = recipe.reframePlan(sourceSize: source.size)
 
         progress?("decoding \(recipe.sourceTimes.count) frames")
         let decoded = try await source.frames(at: recipe.sourceTimes)
 
         progress?("reframing and converting to Display P3")
-        let videoCrop = WallpaperBuilder.zoomed(plan.cropRect, by: recipe.videoZoom)
+        // fit with a blurred fill: each frame first becomes the whole canvas (its fill made from that frame)
+        let fill = try recipe.fitFill.map {
+            try FitFillRenderer(fill: $0, crop: plan.cropRect, canvas: .init(width: plan.coverSize.width, height: plan.coverSize.height))
+        }
+        let pictureCrop = fill == nil ? plan.cropRect : CGRect(x: 0, y: 0, width: plan.coverSize.width, height: plan.coverSize.height)
+        let videoCrop = WallpaperBuilder.zoomed(pictureCrop, by: recipe.videoZoom)
         var window: [RGB16Image] = []
+        var lastPicture = decoded.last!
         for image in decoded {
-            var frame = try image.resized(width: plan.videoSize.width, height: plan.videoSize.height, crop: videoCrop)
+            let picture = try fill?.render(image) ?? image
+            lastPicture = picture
+            var frame = try picture.resized(width: plan.videoSize.width, height: plan.videoSize.height, crop: videoCrop)
             if convertColor { ColorPipeline.convertSRGBToDisplayP3(&frame) }
             window.append(frame)
         }
         if !recipe.coverBlend.isEmpty { try TailBlend.apply(&window, alphas: recipe.coverBlend) }
         let reportBeforeEncoding = try WindowAnalysis.analyze(frames: window)
         // the cover comes from the same decoded last frame, so video end and cover agree in precision
-        var cover = try decoded.last!.resized(width: plan.coverSize.width, height: plan.coverSize.height, crop: plan.cropRect)
+        var cover = try lastPicture.resized(width: plan.coverSize.width, height: plan.coverSize.height, crop: pictureCrop)
         if convertColor { ColorPipeline.convertSRGBToDisplayP3(&cover) }
 
         let sequence = Array(repeating: window.first!, count: recipe.leadFrames) + window

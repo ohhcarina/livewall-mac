@@ -1,7 +1,8 @@
 // Fitting a source video to a phone screen's aspect ratio, and to the resolution cap of the wallpaper video.
 //
 // Two ways (docs/research-notes.md 一.5): `squeeze` rescales the whole picture non-uniformly (what the user picked on
-// the iPhone Duo), `crop` cuts the target aspect out of the picture around a focus point.
+// the iPhone Duo), `crop` cuts the target aspect out of the picture around a focus point. A third way, the whole
+// picture on the screen's canvas with a blurred fill around it, is `FitFill` (`WallpaperRecipe.fitFill`).
 import CoreGraphics
 import Foundation
 
@@ -42,7 +43,8 @@ public enum Reframe {
         return CGRect(x: min(x0, w - rw), y: min(y0, h - rh), width: rw, height: rh)
     }
 
-    /// The research found the video's *long side* must stay <= 2176 (2304 failed; the cover has no such limit).
+    /// iOS limits the video's *long side* (the cover has no such limit). 2176 is the default, enabled on every landscape
+    /// aspect tried; on a 2.13:1 canvas 2208 also enabled motion and 2240 did not (round 67). 2304 failed.
     public static let maxVideoLongSide = 2176
     /// A portrait video is capped lower: 884x1920 enabled motion but 900x1952 up to 1002x2176 did not (rounds 37-38,
     /// 11-14, iPhone 0.46 aspect). 1920 is the highest tested to work; other portrait shapes (iPad, Duo upright) were
@@ -71,13 +73,17 @@ public enum Reframe {
             cropRect = CGRect(x: kept.minX + x, y: kept.minY + y, width: regionW, height: regionH)
         }
         let coverW = Int(regionW), coverH = Int(regionH)
+        return ReframePlan(cropRect: cropRect, coverSize: (coverW, coverH),
+                           videoSize: videoSize(coverWidth: coverW, coverHeight: coverH, maxVideoLongSide: maxVideoLongSide))
+    }
 
-        // video: same aspect as the cover, long side capped, even dimensions for 4:2:0
+    /// The video for a cover of this size: same aspect, long side capped (portrait lower), even dimensions for 4:2:0.
+    public static func videoSize(coverWidth coverW: Int, coverHeight coverH: Int, maxVideoLongSide: Int? = nil) -> (width: Int, height: Int) {
         let cap = maxVideoLongSide ?? (coverH > coverW ? maxPortraitVideoLongSide : Reframe.maxVideoLongSide)
         let scale = min(1.0, Double(cap) / Double(max(coverW, coverH)))
         var videoW = Int((Double(coverW) * scale).rounded()), videoH = Int((Double(coverH) * scale).rounded())
         videoW -= videoW % 2
         videoH -= videoH % 2
-        return ReframePlan(cropRect: cropRect, coverSize: (coverW, coverH), videoSize: (videoW, videoH))
+        return (videoW, videoH)
     }
 }

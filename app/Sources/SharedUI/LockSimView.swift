@@ -24,15 +24,20 @@ public struct LockSimView: View {
     /// Rest on the cover and do not replay while the cover is being scrubbed (each scrubbed picture is a new frame).
     var holdOnCover = false
     /// Show the 点按重播 hint while the pointer is over it (off while a window is being recorded). On a touch screen
-    /// there is no hover, so the hint is always shown there.
+    /// there is no hover, so the hint shows whenever the animation is not playing.
     var showsHoverHint = true
+    /// Draw its own black border, shadow and clock (the Mac app). Off when the caller puts it in a device frame of its
+    /// own that also draws the lock screen over it (iOS).
+    var framed = true
 
-    public init(frames: [CGImage], aspect: Double, replayToken: Int = 0, holdOnCover: Bool = false, showsHoverHint: Bool = true) {
+    public init(frames: [CGImage], aspect: Double, replayToken: Int = 0, holdOnCover: Bool = false, showsHoverHint: Bool = true,
+                framed: Bool = true) {
         self.frames = frames
         self.aspect = aspect
         self.replayToken = replayToken
         self.holdOnCover = holdOnCover
         self.showsHoverHint = showsHoverHint
+        self.framed = framed
     }
     @State private var startDate = Date()
     /// Only while the animation plays: a resting preview must not redraw every frame (energy use while idle).
@@ -46,27 +51,32 @@ public struct LockSimView: View {
     public var body: some View {
         GeometryReader { geo in
             let short = min(geo.size.width, geo.size.height)
-            let bezel = max(4, short * 0.022)
-            let corner = short * 0.075
+            let bezel = framed ? max(4, short * 0.022) : 0
+            let corner = framed ? short * 0.075 : 0
             TimelineView(.animation(minimumInterval: nil, paused: !running)) { context in
                 let position = holdOnCover ? Double(max(0, frames.count - 1)) : framePosition(at: context.date.timeIntervalSince(startDate))
                 Canvas { gc, size in
                     draw(position: position, in: &gc, size: size)
                 }
-                .overlay(alignment: .top) { clock(short: short) }
+                .overlay(alignment: .top) { if framed { clock(short: short) } }
                 .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
             }
             .padding(bezel)
             .background(RoundedRectangle(cornerRadius: corner + bezel, style: .continuous).fill(.black))
-            .overlay(RoundedRectangle(cornerRadius: corner + bezel, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1))
-            .shadow(color: .black.opacity(0.45), radius: short * 0.05, y: short * 0.02)
+            .overlay(RoundedRectangle(cornerRadius: corner + bezel, style: .continuous).strokeBorder(.white.opacity(framed ? 0.14 : 0), lineWidth: 1))
+            .shadow(color: .black.opacity(framed ? 0.45 : 0), radius: short * 0.05, y: short * 0.02)
             .overlay(alignment: .bottom) {
                 Label("点按重播", systemImage: "arrow.counterclockwise")
-                    .font(.callout.weight(.medium)).padding(.horizontal, 12).padding(.vertical, 7)
+                    .font(.callout.weight(.medium))
+                    // drawn on the pictured screen: one line, and no larger than the screen can take
+                    .lineLimit(1)
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
                     .glassCapsule()
                     .padding(.bottom, bezel + short * 0.05)
-                    .opacity(hintVisible ? 1 : 0)
-                    .animation(.easeOut(duration: 0.2), value: hovering)
+                    // a small preview (the Duo's outer screen with its controls up) would be mostly hint
+                    .opacity(hintVisible && geo.size.width >= 200 ? 1 : 0)
+                    .animation(.easeOut(duration: 0.2), value: hintVisible)
                     .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
@@ -93,6 +103,8 @@ public struct LockSimView: View {
 
     private var hintVisible: Bool {
         #if os(iOS)
+        // also after taps: hidden for good after the first, it was missing from the editor's preview while the full
+        // screen one, a view of its own, still showed it (the user, 12-02: 「没有全屏预览的时候也显示点按重播吧」)
         return showsHoverHint && !running
         #else
         return hovering

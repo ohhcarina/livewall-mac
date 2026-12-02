@@ -94,6 +94,27 @@ final class FrameSourceTests: XCTestCase {
         }
     }
 
+    func testTurnedByTheUserMatchesTheTurnedFilmstrip() async throws {
+        // the iOS editor's 向左旋转: the frames, the size and the filmstrip turn together, on top of the track's rotation
+        for degrees in [0.0, 90] {
+            let source = try await FrameSource(url: try await writeClip(transform: CGAffineTransform(rotationAngle: degrees * .pi / 180)))
+            let upright = source.size
+            source.turn(by: -1)
+            XCTAssertEqual(source.turns, 3)
+            XCTAssertEqual(source.size, CGSize(width: upright.height, height: upright.width))
+            let image = try await source.frames(at: [0.2])[0]
+            XCTAssertEqual(Double(image.width), Double(source.size.width), accuracy: 1, "\(degrees)°")
+            let strip = await PreviewImages.filmstrip(of: source.asset, from: 0.15, to: 0.25, count: 1, turns: source.turns)
+            let thumb = try XCTUnwrap(strip.first)
+            for (fx, fy) in [(0.08, 0.1), (0.95, 0.5), (0.9, 0.9), (0.08, 0.9), (0.5, 0.5), (0.92, 0.08)] {
+                XCTAssertEqual(dominant(image, fx, fy), dominant(thumb, fx, fy), "\(degrees)° at (\(fx), \(fy))")
+            }
+            source.turn(by: 1)
+            XCTAssertEqual(source.turns, 0)
+            XCTAssertEqual(source.size, upright)
+        }
+    }
+
     func testSquaredSourceThroughTheWholeBuilderWhenRotated() async throws {
         // the crash in the review: a portrait clip (rotated 90°) used to trap in resized(crop:)
         let url = try await writeClip(transform: CGAffineTransform(rotationAngle: .pi / 2))
@@ -232,6 +253,18 @@ final class SelectiveDecodeTests: XCTestCase {
             // a second look comes from the cache, still the same
             assertSame(try XCTUnwrap(try source.selectiveFrames(at: times, width: 160)), reader)
         }
+    }
+
+    func testSelectiveFramesAfterTurningAreTurned() async throws {
+        // frames cached before a turn were upright the old way; after it they must come back turned (merge of #0031's
+        // turn with #0033's frame cache, 11-25)
+        let source = try await FrameSource(url: try await writeMovingClip())
+        let times = [0.5, 1.5]
+        let before = try XCTUnwrap(try source.selectiveFrames(at: times, width: 160))
+        source.turn(by: -1)
+        let after = try XCTUnwrap(try source.selectiveFrames(at: times, width: 160))
+        XCTAssertNotEqual(before[0].height, after[0].height)
+        assertSame(after, try await source.readerFrames(at: times, width: 160))
     }
 
     func testThinnedThumbnailsMatchDecodingEverything() async throws {

@@ -31,10 +31,14 @@ public final class FrameSource {
     public let duration: Double
     /// Frames per second of the source (nominal).
     public let frameRate: Double
-    /// Displayed size in pixels (rotation applied).
-    public let size: CGSize
-    /// Clockwise quarter turns that bring the stored frames upright (portrait phone videos are stored sideways).
-    public let quarterTurns: Int
+    /// Displayed size in pixels (rotation applied, the track's and `turns`).
+    public private(set) var size: CGSize
+    /// Clockwise quarter turns that bring the stored frames upright (portrait phone videos are stored sideways), plus
+    /// `turns`.
+    public private(set) var quarterTurns: Int
+    /// Clockwise quarter turns the user added on top of the track's own (0...3): a video filmed sideways with the
+    /// phone's orientation lock on, or one meant to lie on its side on a wallpaper of the other shape.
+    public private(set) var turns = 0
     let naturalSize: CGSize
     public let sourceColor: SourceColor
     /// Recently decoded scaled frames (`selectiveFrames`): a plan reads the same frames near the cover several times.
@@ -90,6 +94,18 @@ public final class FrameSource {
         if sdr709.contains(primaries) { return .sdrBT709 }
         if primaries == (kCMFormatDescriptionColorPrimaries_P3_D65 as String) { return .displayP3 }
         return .unsupported("视频的色域是 \(primaries)（不是 BT.709 或 Display P3）")
+    }
+
+    /// Turns the picture a further `by` quarter turns clockwise (negative: counter-clockwise). The proxy turns with it.
+    public func turn(by q: Int) {
+        let q = ((q % 4) + 4) % 4
+        guard q != 0 else { return }
+        turns = (turns + q) % 4
+        quarterTurns = (quarterTurns + q) % 4
+        if q % 2 == 1 { size = CGSize(width: size.height, height: size.width) }
+        // the cached frames are upright the old way
+        frameCache.removeAll()
+        proxy?.turn(by: q)
     }
 
     /// Decoder output settings; `width` is the wanted width of the UPRIGHT frame (nil = full resolution).

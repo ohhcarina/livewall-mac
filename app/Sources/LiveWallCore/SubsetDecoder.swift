@@ -360,6 +360,11 @@ final class FrameCache: @unchecked Sendable {
         lock.withLock { images[Key(pts: pts, width: width)] }
     }
 
+    /// Forgets every frame: they are kept turned upright, and `FrameSource.turn(by:)` changes which way that is.
+    func removeAll() {
+        lock.withLock { images.removeAll(); order.removeAll(); bytes = 0 }
+    }
+
     func insert(_ image: RGB16Image, pts: Double, width: Int) {
         lock.withLock {
             let key = Key(pts: pts, width: width)

@@ -21,7 +21,8 @@ public enum TailBlend {
     /// Mixing weights toward the cover for each frame of `window` (last = cover, weight 0), from the cover backwards:
     /// the second-to-last frame ends `lastStepTarget` from the cover, the one before `ratio` times farther, and so on,
     /// until a frame is already that close. The first frame is never mixed, so the animation starts on real footage.
-    /// - Parameter window: the frames as measured for the checks (same size, cropped like the wallpaper).
+    /// - Parameter window: the frames as measured for the checks (same size, cropped like the wallpaper), in playback
+    ///   order whatever the `PlayDirection`: "before the cover" here means earlier in playback.
     public static func alphas(window: [RGB16Image], lastStepTarget: Double = lastStepTarget, ratio: Double = ratio) -> [Double] {
         var alphas = [Double](repeating: 0, count: window.count)
         guard window.count >= 3, let cover = window.last else { return alphas }

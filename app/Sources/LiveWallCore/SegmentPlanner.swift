@@ -61,26 +61,38 @@ public enum SegmentPlanner {
     /// Plays the whole stretch from `start` to `cover`; the last frames close in on the cover by being picked closer to
     /// it in time, never by mixing (11-12: mixing doubled moving things and made the end dizzying, R6-1; the same
     /// fireworks unmixed were smooth, R7-2).
+    ///
+    /// `direction` (`PlayDirection`): forward takes `start` before the cover and plays toward it; reverse takes `start`
+    /// AFTER the cover and plays from there back to it (times come out descending, the last is still the cover). The
+    /// picking below runs on playback frame numbers (`FrameAxis`), so the tail rules hold on the order the frames play.
     public static func plan(source: FrameSource, start: Double, cover: Double,
-                            crop: CGRect = WindowPlanner.fullFrame) async throws -> Plan {
-        guard cover > start else { throw EngineError.invalid("the selected range is empty") }
+                            crop: CGRect = WindowPlanner.fullFrame, direction: PlayDirection = .forward) async throws -> Plan {
+        guard direction == .forward ? cover > start : start > cover else { throw EngineError.invalid("the selected range is empty") }
         let fps = max(1, source.frameRate)
+        let axis = FrameAxis(direction, frameRate: fps, duration: source.duration)
         let small = WindowPlanner.decodeWidth(sampleWidth, crop: crop)
         let shrink = { (image: RGB16Image) in try WindowPlanner.cropped(image, to: crop, width: sampleWidth) }
+        /// Playback frames `lo...hi`, every `stride`-th, decoded in one pass over their source span; the closure gives
+        /// the one nearest a playback frame (clamped to the run).
+        func run(_ lo: Int, _ hi: Int, stride: Int) async throws -> (count: Int, image: (Int) -> RGB16Image) {
+            let a = min(axis.source(lo), axis.source(hi)), b = max(axis.source(lo), axis.source(hi))
+            let images = try await source.thumbnails(from: mid(a, fps), to: mid(b, fps), fps: fps / Double(stride),
+                                                     width: small, transform: shrink).map(\.image)
+            return (images.count, { p in images[min(max(0, (axis.source(p) - a + stride / 2) / stride), images.count - 1)] })
+        }
         // the cover is the frame the person picked, also on a still or repeated stretch: 11-18 「用户有可能会想要最后不动
         // ……可以按需提醒但是不要直接做」. Walking it back to where the picture stopped (from R5-1, 11-11) also caught what
         // was still settling (the bottom of 「auto」 on the GTA logo, 11-18 「auto的底部都是虚的」), and its reason did not
         // hold: identical last frames turned motion on (R6-3, R7-1, R46-3 with all 22 frames the same)
         do {
-            let even = frameIndices(start: start, cover: cover, frameRate: fps, duration: source.duration)
+            let even = playbackFrameIndices(start: start, cover: cover, axis: axis, duration: source.duration)
             let cover = even[10]
             // the last frames before the cover, one by one: where the step into it can go
             let nearFirst = max(0, cover - nearCount)
-            let near = try await source.thumbnails(from: mid(nearFirst, fps), to: mid(cover, fps), fps: fps,
-                                                   width: small, transform: shrink).map(\.image)
+            let near = try await run(nearFirst, cover, stride: 1)
             try Task.checkCancellation()
             guard near.count > 1 else { throw EngineError.invalid("no frames decoded before the cover") }
-            let nearImage = { (index: Int) in near[min(max(0, index - nearFirst), near.count - 1)] }
+            let nearImage = near.image
 
             // what the tail is picked from: frames from the 7th pick to the cover (the last 4 only move after it), at
             // most `poolCount` of them, evenly thinned on long stretches (11-12 review: every frame of a minute-long
@@ -88,15 +100,13 @@ public enum SegmentPlanner {
             let stride = max(1, (cover - even[6] + poolCount - 1) / poolCount)
             let steps = min(cover / stride, (cover - even[6] + stride - 1) / stride)
             let poolFirst = cover - steps * stride
-            let pool = steps == 0 ? [] : try await source.thumbnails(from: mid(poolFirst, fps), to: mid(cover, fps),
-                                                                      fps: fps / Double(stride), width: small,
-                                                                      transform: shrink).map(\.image)
-            let anchor = try await source.frames(at: [mid(even[3], fps)], width: small).map(shrink)
+            let pool = steps == 0 ? nil : try await run(poolFirst, cover, stride: stride)
+            let anchor = try await source.frames(at: [axis.time(even[3])], width: small).map(shrink)
             try Task.checkCancellation()
             let image = { (index: Int) -> RGB16Image in
                 if index >= nearFirst { return nearImage(index) }
-                if index == even[3] || pool.isEmpty { return anchor[0] }
-                return pool[min(max(0, (index - poolFirst + stride / 2) / stride), pool.count - 1)]
+                guard let pool, pool.count > 0, index != even[3] else { return anchor[0] }
+                return pool.image(index)
             }
             let coverImage = nearImage(cover)
             let window = [anchor[0]] + even[4...].map(image)
@@ -105,7 +115,7 @@ public enum SegmentPlanner {
             // pick if close enough, else the earliest of the last `nearCount` frames that is, else the cover twice
             if picks[9] != cover {
                 let candidates = [picks[9]] + (max(picks[9] + 1, cover - nearCount)..<cover)
-                let full = try await WindowPlanner.windowFrames(source: source, times: (candidates + [cover]).map { mid($0, fps) },
+                let full = try await WindowPlanner.windowFrames(source: source, times: (candidates + [cover]).map(axis.time),
                                                                 crop: crop)
                 if let i = candidates.indices.first(where: { full[$0].meanAbsDiff(full[full.count - 1]) <= holdAbove }) {
                     picks[9] = candidates[i]
@@ -114,7 +124,7 @@ public enum SegmentPlanner {
                     picks = pullTail(even, targets: [-1] + pullTargets(window).dropFirst()) { image($0).meanAbsDiff(coverImage) }
                 }
             }
-            let times = picks.map { mid($0, fps) }
+            let times = picks.map(axis.time)
             var frames = try await WindowPlanner.windowFrames(source: source, times: times, crop: crop)
             // picked as close as time allows, one region may still be far from the cover: something popping in over the
             // last frames on a still picture (11-18 GTA logo, rounds 46-48: the mean read 3.5 and motion did not turn
@@ -169,9 +179,10 @@ public enum SegmentPlanner {
     /// time and stops at the first one whose largest step (with the tail picked as `plan` does) passes `ceiling`. No
     /// upper limit on how far back (11-11, the user: 「往前取多少让用户决定吧，我们不做限制」); far stretches are sampled more
     /// sparsely and only decoded when everything closer was smooth.
+    /// Reverse (`direction`): the latest start after the cover, the same way mirrored.
     public static func smoothestStart(source: FrameSource, cover: Double, crop: CGRect = WindowPlanner.fullFrame,
-                                      ceiling: Double = smoothStep) async throws -> Double {
-        var sweep = StartSweep(source: source, cover: cover, crop: crop)
+                                      ceiling: Double = smoothStep, direction: PlayDirection = .forward) async throws -> Double {
+        var sweep = StartSweep(source: source, cover: cover, crop: crop, direction: direction)
         while !sweep.isComplete, !sweep.foundRough(above: ceiling), !sweep.reached(startReach) {
             try await sweep.measureNextTier(source: source)
         }
@@ -188,18 +199,20 @@ public enum SegmentPlanner {
     public static func smoothestStart(source: FrameSource, sweep: StartSweep, ceiling: Double = smoothStep) async throws -> Double {
         let minSpan = 10 / max(1, source.frameRate)
         let cover = sweep.cover
-        guard cover > minSpan else { return 0 }
+        // on the sweep's mirrored time (`StartSweep.tau`): forward it is the source time, reverse mirrored about the cover
+        guard sweep.room > minSpan else { return sweep.real(sweep.floorTau) }
         // up to the first rough span: farther smooth ones are past a jumpy stretch
-        let reached = sweep.points.prefix { $0.maxStep <= ceiling && cover - $0.start <= startReach + 1e-6 }
+        let reached = sweep.tauPoints.prefix { $0.maxStep <= ceiling && cover - $0.start <= startReach + 1e-6 }
         let best = reached.last?.start ?? cover - minSpan
         // the samples are small; measured the way the check does, fine texture can read higher: back off until it fits
-        var start = max(0, best)
+        var start = max(sweep.floorTau, best)
         for _ in 0..<4 {
-            let p = try await plan(source: source, start: start, cover: cover, crop: sweep.crop)
+            let p = try await plan(source: source, start: sweep.real(start), cover: cover, crop: sweep.crop,
+                                   direction: sweep.direction)
             guard p.maxStep > ceiling, cover - start > minSpan * 1.2 else { break }
             start = cover - (cover - start) * 0.85
         }
-        return start
+        return sweep.real(start)
     }
 
     /// How starts in `from..<to` feel: one stretch of the colour bar under the start row.
@@ -213,19 +226,29 @@ public enum SegmentPlanner {
     /// stopping at the first rough span. How a start feels is not monotonic in how far back it is: 11-18 GTA logo, some
     /// starts put a frame on the instant the logo lit up and stepped over 12, a start 5.6 s back stepped 11.2; the bar,
     /// which painted everything past the first rough span orange and red, sat next to a sidebar saying 平滑.
-    public static func feelBands(source: FrameSource, cover: Double, crop: CGRect = WindowPlanner.fullFrame) async throws -> [FeelBand] {
-        var sweep = StartSweep(source: source, cover: cover, crop: crop)
+    /// Reverse (`direction`): bands from the cover to the end of the video, nearest the cover first, `from < to` as ever.
+    public static func feelBands(source: FrameSource, cover: Double, crop: CGRect = WindowPlanner.fullFrame,
+                                 direction: PlayDirection = .forward) async throws -> [FeelBand] {
+        var sweep = StartSweep(source: source, cover: cover, crop: crop, direction: direction)
         while !sweep.isComplete { try await sweep.measureNextTier(source: source) }
         return feelBands(sweep)
     }
 
     /// The bands as far as `sweep` has measured: from the cover back `sweep.measuredBack` (to 0:00 once complete).
     public static func feelBands(_ sweep: StartSweep) -> [FeelBand] {
-        let cover = sweep.cover
+        let bands = tauFeelBands(sweep)
+        guard sweep.direction == .reverse else { return bands }
+        return bands.map { FeelBand(from: sweep.real($0.to), to: sweep.real($0.from), feel: $0.feel) }
+    }
+
+    /// `feelBands` on the sweep's mirrored time (forward: source time); `floorTau` is 0:00 forward, the video's end in
+    /// reverse.
+    private static func tauFeelBands(_ sweep: StartSweep) -> [FeelBand] {
+        let cover = sweep.cover, zero = sweep.floorTau
         // nothing to measure (cover in the first 10 frames, or too few samples): smooth, as `smoothestStart` answers 0
         // there. Never empty: an empty answer is not asked again and left the bar grey (11-18 review)
-        let whole = [FeelBand(from: 0, to: max(0, cover), feel: .smooth)]
-        let points = sweep.points
+        let whole = [FeelBand(from: zero, to: max(zero, cover), feel: .smooth)]
+        let points = sweep.tauPoints
         guard !points.isEmpty else { return sweep.isComplete ? whole : [] }
         var bands: [FeelBand] = []
         var upper = cover
@@ -233,8 +256,8 @@ public enum SegmentPlanner {
             // each measured start speaks for the stretch halfway to its neighbours; the farthest also for what is left,
             // to 0:00 once there is no more to measure, until then to where its tier reaches (at most 5 % farther)
             let farthest = k == points.count - 1
-            let lower = farthest ? (sweep.isComplete ? 0 : max(0, cover - sweep.measuredBack))
-                                 : max(0, (point.start + points[k + 1].start) / 2)
+            let lower = farthest ? (sweep.isComplete ? zero : max(zero, cover - sweep.measuredBack))
+                                 : max(zero, (point.start + points[k + 1].start) / 2)
             let f = feel(maxStep: point.maxStep)
             if let last = bands.last, last.feel == f {
                 bands[bands.count - 1].from = lower
@@ -257,24 +280,45 @@ public enum SegmentPlanner {
     /// put a 5.6 s start on frames 3 apart from the plan's (11-18 GTA logo); farther back 10 fps, so a tier holds at most
     /// ~200 samples (review: 30 fps out to 20 s was ~600, a quarter gigabyte for portrait crops); the rest at about 2 a
     /// second.
+    ///
+    /// Reverse (`direction`): starts after the cover, toward the end of the video. Internally the sweep runs on a time
+    /// mirrored about the cover (`tau` = 2 cover - t), so the measuring is the forward one; forward `tau` is the time.
     public struct StartSweep {
         public let cover: Double
         public let crop: CGRect
-        /// Nearest the cover first.
-        public private(set) var points: [(start: Double, maxStep: Double)] = []
+        public let direction: PlayDirection
+        /// Starts (source seconds) with the largest step of their plan, nearest the cover first.
+        public var points: [(start: Double, maxStep: Double)] {
+            direction == .forward ? tauPoints : tauPoints.map { (real($0.start), $0.maxStep) }
+        }
+        /// `points` on the mirrored time.
+        private(set) var tauPoints: [(start: Double, maxStep: Double)] = []
+        /// Seconds from the cover to the end of the video the way the starts go (to 0:00 forward), or to the end of the
+        /// kept part (`within`).
+        let room: Double
+        /// 0:00 forward; the end of the video, mirrored, in reverse (the kept part's ends with `within`).
+        var floorTau: Double { cover - room }
+        private let duration: Double
+        func real(_ tau: Double) -> Double { direction == .forward ? tau : 2 * cover - tau }
         /// No more to measure: back to 0:00, or nothing left to sample.
         public private(set) var isComplete = false
         private var tier = 0
         private var span: Double
         private let tiers: [(back: Double, fps: Double)]
 
-        public init(source: FrameSource, cover: Double, crop: CGRect = WindowPlanner.fullFrame) {
+        public init(source: FrameSource, cover: Double, crop: CGRect = WindowPlanner.fullFrame,
+                    direction: PlayDirection = .forward, within: ClosedRange<Double>? = nil) {
             self.cover = cover
             self.crop = crop
+            self.direction = direction
+            // the kept part of the source (the App's 裁剪视频): no start, and no sample, outside it
+            let lower = max(0, within?.lowerBound ?? 0)
+            duration = min(source.duration, within?.upperBound ?? source.duration)
+            room = direction == .forward ? max(0, cover - lower) : max(0, duration - cover)
             let minSpan = 10 / max(1, source.frameRate)
             span = minSpan
             tiers = [(2, source.frameRate), (8, min(source.frameRate, 30)), (20, min(source.frameRate, 10)), (.infinity, 2)]
-            isComplete = cover <= minSpan
+            isComplete = room <= minSpan
         }
 
         /// The tier left is the one over the whole rest of the video, sampled about twice a second.
@@ -283,14 +327,14 @@ public enum SegmentPlanner {
         /// How far back from the cover the starts measured so far go.
         public var measuredFrom: Double { points.last?.start ?? cover }
 
-        public func foundRough(above ceiling: Double = smoothStep) -> Bool { points.contains { $0.maxStep > ceiling } }
+        public func foundRough(above ceiling: Double = smoothStep) -> Bool { tauPoints.contains { $0.maxStep > ceiling } }
 
         /// How far back from the cover the tiers measured so far reach (each tier's last start falls up to 5 % short
         /// of its reach, as the spans grow 5 % at a time).
         public private(set) var measuredBack = 0.0
 
         /// Measured `seconds` back from the cover (or to 0:00).
-        public func reached(_ seconds: Double) -> Bool { isComplete || measuredBack >= min(seconds, cover) - 1e-6 }
+        public func reached(_ seconds: Double) -> Bool { isComplete || measuredBack >= min(seconds, room) - 1e-6 }
 
         /// The smoothest start is known (`SegmentPlanner.smoothestStart(source:sweep:)` will not move with more tiers).
         public var knowsSmoothestStart: Bool { foundRough() || reached(startReach) }
@@ -304,25 +348,28 @@ public enum SegmentPlanner {
             guard !isComplete, tier < tiers.count else { isComplete = true; return }
             let (back, tierFPS) = tiers[tier]
             tier += 1
-            defer { measuredBack = isComplete ? cover : max(measuredBack, min(back, cover)) }
-            let from = max(0, cover - back)
-            let fps = back.isInfinite ? min(2, 400 / max(1, cover)) : tierFPS
+            defer { measuredBack = isComplete ? room : max(measuredBack, min(back, room)) }
+            // forward: from `from` to the cover; reverse: from the cover to `cover + (cover - from)`, read mirrored
+            let from = max(floorTau, cover - back)
+            let fps = back.isInfinite ? min(2, 400 / max(1, room)) : tierFPS
             let width = WindowPlanner.decodeWidth(sampleWidth, crop: crop)
             let crop = self.crop
             let shrink = { (image: RGB16Image) in try WindowPlanner.cropped(image, to: crop, width: sampleWidth) }
             // a coarse look: any frame near each sample time will do, so high-frame-rate streams skip frames (#0033)
-            let samples = if tier > 2, let copy {
-                try await copy.thumbnails(from: from, to: cover, fps: fps, width: width, transform: shrink)
+            let (lo, hi) = direction == .forward ? (from, cover) : (cover, min(duration, real(from)))
+            var samples = if tier > 2, let copy {
+                try await copy.thumbnails(from: lo, to: hi, fps: fps, width: width, transform: shrink)
             } else {
-                try await source.thumbnails(from: from, to: cover, fps: fps, width: width, exact: false, transform: shrink)
+                try await source.thumbnails(from: lo, to: hi, fps: fps, width: width, exact: false, transform: shrink)
             }
+            if direction == .reverse { samples = samples.reversed().map { (real($0.time), $0.image) } }
             try Task.checkCancellation()
             guard samples.count > 1 else { isComplete = true; return }
             while span <= cover - from + 1e-6 {
                 let times = (0...10).map { cover - span * Double(10 - $0) / 10 }
-                points.append((cover - span, sampledMaxStep(samples, at: times)))
-                if span >= cover - 1e-6 { isComplete = true; return }
-                span = min(cover, span * growth)
+                tauPoints.append((cover - span, sampledMaxStep(samples, at: times)))
+                if span >= room - 1e-6 { isComplete = true; return }
+                span = min(room, span * growth)
             }
             if tier == tiers.count { isComplete = true }
         }
@@ -344,6 +391,17 @@ public enum SegmentPlanner {
         let c = min(last, max(steps, Int((cover * fps + 1e-6).rounded(.down))))
         let s = max(0, min(c - steps, Int((start * fps + 1e-6).rounded(.down))))
         return (0...steps).map { s + Int((Double(c - s) * Double($0) / Double(steps)).rounded()) }
+    }
+
+    /// `frameIndices` in playback frame numbers (`FrameAxis`): forward the same; reverse the cover is the frame shown at
+    /// `cover` (at least 10 frames before the end) and `start` lies after it, mirrored so the picks still increase.
+    static func playbackFrameIndices(start: Double, cover: Double, axis: FrameAxis, duration: Double) -> [Int] {
+        guard axis.reverse else { return frameIndices(start: start, cover: cover, frameRate: axis.fps, duration: duration) }
+        let fps = axis.fps, steps = 10, last = axis.lastFrame
+        let c = max(0, min(last - steps, Int((cover * fps + 1e-6).rounded(.down))))
+        let e = min(last, max(c + steps, Int((start * fps + 1e-6).rounded(.down))))
+        let pc = last - c, ps = last - e
+        return (0...steps).map { ps + Int((Double(pc - ps) * Double($0) / Double(steps)).rounded()) }
     }
 
     /// `frameIndices` as mid-frame times, so rounding never picks one frame twice. Even times fall on frame boundaries,

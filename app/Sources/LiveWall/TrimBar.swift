@@ -2,11 +2,15 @@ import LiveWallCore
 import SharedUI
 import SwiftUI
 
-/// The timeline in two rows, in the order people decide (11-12, the user picked this from three mock-ups in
-/// `_archive/_handoff/1111-时间轴三版.html`):
-/// 1. 选封面 — the whole video; pointing anywhere puts the cover (where the animation stops) there.
-/// 2. 选起点 — the seconds before the cover, enlarged so even a fraction of a second can be dragged, with the start
-///    handle. The colour bar under it says how the animation feels for a start at each place (hover for the words).
+/// The lock-screen view's timeline in two rows, in the order people decide (11-12, the user picked this from three
+/// mock-ups in `_archive/_handoff/1111-时间轴三版.html`), over the kept part of the video only (裁剪视频, 12-01):
+/// 1. 选封面 — the kept part; pointing anywhere puts the cover (where the animation stops) there.
+/// 2. 选起点 — the seconds between the cover and the start, enlarged so even a fraction of a second can be dragged, with
+///    the start handle: before the cover forward (the cover at the right), after it in reverse (the cover at the left),
+///    always at the same scale, empty past the kept part's ends. Clicking or dragging on its pictures previews that
+///    frame on the lock screen; only the handle moves the start (12-01 「点击默认是预览点击位置的帧，而不是选起点，拖动箭头
+///    才是」). Once 「找最顺的起点」 has run, the colour bar under it says how the animation feels for a start at each place
+///    (hover for the words).
 struct TrimBar: View {
     @Bindable var project: Project
 
@@ -45,31 +49,45 @@ struct TrimBar: View {
     /// The cover is dragged, or its plan has not answered yet (or failed): what the start row has of the last plan
     /// belongs to another cover. `Project.answeredCover` knows; no guessing here (11-18 review).
     private var coverIsMoving: Bool { dragging == .cover || project.answersAreStale }
-    /// Finer pictures for the start row (the whole-video strip has too few to fill it).
-    @State private var zoomStrip: (window: ClosedRange<Double>, images: [CGImage])?
+    /// Finer pictures for the start row (the whole-video strip has too few to fill it), with the video they are of.
+    @State private var zoomStrip: (video: URL?, window: ClosedRange<Double>, images: [CGImage])?
+    /// The pictures, while they are of the video that is open (the same window of another video needs its own).
+    private var startPictures: (window: ClosedRange<Double>, images: [CGImage])? {
+        zoomStrip.flatMap { $0.video == project.sourceURL ? (window: $0.window, images: $0.images) : nil }
+    }
+    /// What the start row's pictures depend on: the same window of another video needs its own.
+    private struct StripKey: Equatable {
+        var video: URL?
+        var window, filmed: ClosedRange<Double>
+    }
     @State private var barHovered = false
     /// The planned frame the pointer is over (bubble with its picture). `LIVEWALL_STATE=tick` shows one, for screenshots.
     @State private var hoverTick: Int? = ProcessInfo.processInfo.environment["LIVEWALL_STATE"]?.contains("tick") == true ? 3 : nil
     /// Where the pointer is on the colour bar, as a fraction of its width. `LIVEWALL_STATE=skip` shows one.
     @State private var hoverZone: Double? = ProcessInfo.processInfo.environment["LIVEWALL_STATE"]?.contains("skip") == true ? 0.12 : nil
 
+    /// The cover is the stretch's later end and the start lies before it; in reverse the other way round.
+    private var forward: Bool { project.clip.direction == .forward }
+    /// Room for the start handle on the side it sits on, and for the frame on the other.
+    private var leadPad: CGFloat { forward ? handleWidth : 3 }
+    private var trailPad: CGFloat { forward ? 3 : handleWidth }
+
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
             playButton
             VStack(alignment: .leading, spacing: 5) {
-                title("选封面") { coverLabel }
-                // lined up with the start row's pictures (its handle sits left of them)
-                coverRow.frame(height: coverHeight).padding(.leading, handleWidth).padding(.trailing, 3)
+                title("选封面", note: keptNote) { coverLabel }
+                // lined up with the start row's pictures (its handle sits beside them)
+                coverRow.frame(height: coverHeight).padding(.leading, leadPad).padding(.trailing, trailPad)
                 title("选起点") {
-                    if project.startIsSettling {
-                        // the automatic start may still move (once): say so instead of a number that is about to change
+                    if project.searching != nil {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
                             Text("正在找最顺的起点…")
                         }
-                        .help("先按封面前 2 秒给出了画面；量完封面前 20 秒后，起点可能再往前挪一次，颜色条同时出现")
                     } else {
-                        Text(String(format: "封面前 %.1f 秒 · %.1f× 快放", project.span, project.speedUp)).monospacedDigit()
+                        Text(String(format: "%@ %.1f 秒 · %.1f× 快放", project.startSide, project.span, project.speedUp))
+                            .monospacedDigit()
                             .help("锁屏只用约 0.75 秒播这一整段，所以是快放")
                     }
                 }
@@ -77,9 +95,6 @@ struct TrimBar: View {
                 startRow.frame(height: tickArea + startHeight + zoneGap + zoneHeight)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .glassPanel(cornerRadius: 22)
         .onHover { barHovered = $0 && !SnapshotHook.scripted }
         // another video: a drag cut off without its end (gesture cancelled) must not carry over (11-18 re-review)
         .task(id: fine) {
@@ -89,20 +104,38 @@ struct TrimBar: View {
             let images = await PreviewImages.filmstrip(of: asset, from: window.lowerBound, to: window.upperBound, count: 12)
             if !Task.isCancelled, !images.isEmpty { withAnimation(.easeOut(duration: 0.2)) { fineStrip = (window, images) } }
         }
+        .task(id: project.trim) {
+            // pictures of the kept part for the cover row, once the trim has settled
+            let kept = project.trim
+            guard project.isTrimmed, project.keptStrip?.window != kept else { return }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let asset = project.previewAsset else { return }
+            let images = await PreviewImages.filmstrip(of: asset, from: kept.lowerBound, to: kept.upperBound)
+            if !Task.isCancelled, !images.isEmpty, project.trim == kept {
+                withAnimation(.easeOut(duration: 0.2)) { project.keptStrip = (kept, images) }
+            }
+        }
         .onChange(of: project.sourceURL) {
             holdTimer?.cancel(); holdTimer = nil
             fine = nil; fineStrip = nil; dragging = nil; frozenWindow = nil; startZoomed = false
         }
     }
 
-    private func title(_ text: String, @ViewBuilder trailing: () -> some View) -> some View {
+    private func title(_ text: String, note: String? = nil, @ViewBuilder trailing: () -> some View) -> some View {
         HStack(spacing: 8) {
             Text(text).fontWeight(.semibold)
+            if let note { Text(note).foregroundStyle(.secondary).monospacedDigit() }
             Spacer()
             trailing().foregroundStyle(.secondary)
         }
         .font(.caption)
         .opacity((dragging != nil && fine == nil) || project.isPlaying ? 0.5 : 1)
+    }
+
+    /// Where the kept part lies in the video, in its own times, once trimmed: the rows show only that part.
+    private var keptNote: String? {
+        guard project.isTrimmed else { return nil }
+        return "裁剪后 \(clock(project.trim.lowerBound)) – \(clock(project.trim.upperBound))（共 \(clock(project.duration))）"
     }
 
     /// The cover is what the lock screen shows most of the time: its picture, not just its time.
@@ -121,19 +154,18 @@ struct TrimBar: View {
                     .background(Color.yellow, in: Capsule())
                     .transition(.opacity)
             }
-            Text("封面 " + clock(project.rangeEnd, precise: fine != nil)).monospacedDigit()
+            Text("封面 " + clock(project.clip.cover, precise: fine != nil)).monospacedDigit()
         }
         .help("动画停在这一帧，也是锁屏平时的画面。拖动时按住不动片刻可以逐帧微调")
     }
 
-    /// In lock-screen mode the button wakes the (simulated) phone; in source mode it plays the chosen range.
+    /// Wakes the (simulated) phone.
     private var playButton: some View {
-        let lock = project.viewMode == .lockScreen
-        return Button {
-            if lock { project.wake() } else { project.togglePlay() }
+        Button {
+            project.wake()
         } label: {
             // a plain circle: the bar itself is the glass, no glass on glass
-            Image(systemName: !lock && project.isPlaying ? "pause.fill" : "play.fill")
+            Image(systemName: "play.fill")
                 .font(.system(size: 17, weight: .semibold))
                 .frame(width: 40, height: 40)
                 .background(.white.opacity(0.12), in: Circle())
@@ -141,8 +173,8 @@ struct TrimBar: View {
                 .contentTransition(.symbolEffect(.replace))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(lock ? "播放锁屏动画" : (project.isPlaying ? "暂停" : "播放"))
-        .help(lock ? "播放锁屏动画（空格键）" : (project.isPlaying ? "暂停（空格键）" : "播放所选片段（空格键）"))
+        .accessibilityLabel("播放锁屏动画")
+        .help("播放锁屏动画（空格键）")
     }
 
     // MARK: row 1, the cover
@@ -150,18 +182,24 @@ struct TrimBar: View {
     private var coverRow: some View {
         GeometryReader { geo in
             let w = max(1, geo.size.width)
-            let total = max(project.duration, 0.001)
-            let shown = fine ?? 0...total
+            let kept = project.trim
+            let shown = fine ?? kept
             let span = max(0.001, shown.upperBound - shown.lowerBound)
             let x = { (t: Double) -> CGFloat in CGFloat((t - shown.lowerBound) / span) * w }
             let time = { (px: CGFloat) -> Double in shown.lowerBound + Double(min(max(0, px / w), 1)) * span }
-            let startX = x(project.rangeStart), endX = x(project.rangeEnd)
+            let loX = x(project.clip.lo), hiX = x(project.clip.hi), coverX = x(project.clip.cover)
 
             ZStack(alignment: .topLeading) {
                 ZStack(alignment: .topLeading) {
                     // the whole-video strip, stretched with the zoom (that is the transition), finer pictures over it
                     if fine == nil {
-                        filmstrip(project.filmstrip, width: w, height: coverHeight).transition(.opacity)
+                        if !project.isTrimmed {
+                            filmstrip(project.filmstrip, width: w, height: coverHeight).transition(.opacity)
+                        } else if let strip = project.keptStrip, strip.window == kept {
+                            filmstrip(strip.images, width: w, height: coverHeight).transition(.opacity)
+                        } else {
+                            LoadingStrip(slots: 12).frame(width: w, height: coverHeight).transition(.opacity)
+                        }
                     } else {
                         // zoomed: the loading strip under the window's own pictures, which lag a moment while it pans,
                         // never the coarse pictures stretched huge (11-18 review)
@@ -173,12 +211,13 @@ struct TrimBar: View {
                         }
                     }
                     if fine != nil { frameTicks(shown: shown, width: w) }
-                    Rectangle().fill(.black.opacity(0.55)).frame(width: max(0, startX), height: coverHeight)
-                    Rectangle().fill(.black.opacity(0.55)).frame(width: max(0, w - endX), height: coverHeight).offset(x: endX)
+                    Rectangle().fill(.black.opacity(0.55)).frame(width: max(0, loX), height: coverHeight)
+                    Rectangle().fill(.black.opacity(0.55)).frame(width: max(0, w - hiX), height: coverHeight).offset(x: hiX)
                     RoundedRectangle(cornerRadius: 4)
                         .strokeBorder(Color.yellow.opacity(0.9), lineWidth: 2)
-                        .frame(width: max(4, endX - startX + 2), height: coverHeight)
-                        .offset(x: min(startX - 1, endX - 3))
+                        .frame(width: max(4, hiX - loX + 2), height: coverHeight)
+                        // a stretch too short to see keeps its 4 pt on the cover's side
+                        .offset(x: forward ? min(loX - 1, hiX - 3) : loX - 1)
                 }
                 .frame(width: w, height: coverHeight, alignment: .topLeading)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -187,9 +226,9 @@ struct TrimBar: View {
                 // the cover: a tall yellow pin
                 Capsule().fill(Color.yellow).frame(width: 4, height: coverHeight + 8)
                     .shadow(color: .black.opacity(0.5), radius: 2)
-                    .offset(x: endX - 2, y: -4)
+                    .offset(x: coverX - 2, y: -4)
                     .allowsHitTesting(false)
-                playhead(at: x(project.playhead), height: coverHeight)
+                if let t = project.previewTime, shown.contains(t) { previewLine(at: x(t), height: coverHeight) }
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
@@ -210,27 +249,27 @@ struct TrimBar: View {
                         var pan = 0.0
                         if px > w, px > previousX { pan = Double((px - max(previousX, w)) / w) * span }
                         if px < 0, px < previousX { pan = Double((px - min(previousX, 0)) / w) * span }
-                        pan = min(max(pan, -window.lowerBound), total - window.upperBound)
+                        pan = min(max(pan, kept.lowerBound - window.lowerBound), kept.upperBound - window.upperBound)
                         let moved = (window.lowerBound + pan)...(window.upperBound + pan)
                         let t = min(max(moved.lowerBound, moved.lowerBound + Double(px / w) * span), moved.upperBound)
                         project.moveCover(to: ((t * fps).rounded(.down) + 0.5) / fps, keeping: spanAtBegin)
-                        if pan != 0, moved.contains(project.rangeEnd) { fine = moved }
+                        if pan != 0, moved.contains(project.clip.cover) { fine = moved }
                     } else {
                         project.moveCover(to: time(px), keeping: spanAtBegin)
                     }
                     if fromLock {
-                        project.scrub(at: project.rangeEnd)                 // stays on the lock screen
+                        project.scrub(at: project.clip.cover)               // stays on the lock screen
                     } else {
-                        project.seek(to: project.rangeEnd)
+                        project.seek(to: project.clip.cover)
                     }
                 }
                 .onEnded { _ in end("调整封面") })
             .onAppear { coverRowWidth = w }
             .onChange(of: w) { coverRowWidth = w }
-            .help("点按或拖动，动画停在哪一帧（O）；拖动时按住不动片刻，时间轴放大，可以逐帧微调")
+            .help("点按或拖动，动画停在哪一帧；拖动时按住不动片刻，时间轴放大，可以逐帧微调")
             .accessibilityElement()
             .accessibilityLabel("封面")
-            .accessibilityValue(clock(project.rangeEnd))
+            .accessibilityValue(clock(project.clip.cover))
             .accessibilityAdjustableAction { nudge(start: false, $0) }
         }
     }
@@ -253,32 +292,37 @@ struct TrimBar: View {
 
     // MARK: row 2, the start
 
-    /// The seconds before the cover the start row shows. It changes only with what the person does (11-20, the user:
-    /// 「范围在很多情况下会自己变，让人有不确定感，这块你参考下成熟做法吧」; 11-18 「底下不管怎么样都应该是固定的」): like the
-    /// trim bar in Photos, one scale that slides with the cover, zoomed in while the handle is held, widened when the start
-    /// is pushed past its left end. It used to follow how far back the footage stayed smooth, so it changed as the
-    /// search went on and after each drag.
+    /// The seconds from the cover toward the start that the row shows. It changes only with what the person does (11-20,
+    /// the user: 「范围在很多情况下会自己变，让人有不确定感，这块你参考下成熟做法吧」; 11-18 「底下不管怎么样都应该是固定的」):
+    /// like the trim bar in Photos, one scale that slides with the cover, past the video's ends too (drawn empty: filling
+    /// the row there made a stretch at the end look selected all over in reverse), zoomed in while the handle is held,
+    /// widened when the start is pushed past the far edge.
     private var zoomWindow: ClosedRange<Double> {
-        let cover = project.rangeEnd
-        let lo = max(0, cover - zoomWidth)
-        return lo...max(cover, lo + 0.001)
+        let cover = project.clip.cover, width = max(zoomWidth, 0.001)
+        return forward ? (cover - width)...cover : cover...(cover + width)
     }
 
-    /// How many seconds the start row shows, before it is cut at 0:00: what the automatic start may use
-    /// (`SegmentPlanner.startReach`), or as far as the start if that is farther (pushed past the left end, keys, undo).
-    /// So it narrows again when the start comes back (11-20 「放大了之后没办法缩小了」).
+    /// How many seconds the row shows: `SegmentPlanner.startReach` (what the search covers; the kept part if shorter),
+    /// or as far as the start if that is farther (pushed past the far edge, keys, undo). So it narrows again when the
+    /// start comes back (11-20 「放大了之后没办法缩小了」).
     private var zoomWidth: Double {
-        max(SegmentPlanner.startReach, project.span * 1.05)
+        max(min(SegmentPlanner.startReach, project.trim.upperBound - project.trim.lowerBound), project.span * 1.05)
+    }
+
+    /// The part of a window the kept part of the video has pictures for.
+    private func filmed(_ window: ClosedRange<Double>) -> ClosedRange<Double> {
+        let kept = project.trim
+        let lo = min(max(kept.lowerBound, window.lowerBound), kept.upperBound)
+        return lo...max(lo + 0.001, min(kept.upperBound, window.upperBound))
     }
 
     private var startRow: some View {
         GeometryReader { geo in
             let shown = frozenWindow ?? zoomWindow
             let span = shown.upperBound - shown.lowerBound
-            let inner = max(1, geo.size.width - handleWidth - 3)        // room for the handle left, the frame right
-            let x = { (t: Double) -> CGFloat in handleWidth + CGFloat((t - shown.lowerBound) / span) * inner }
-            let time = { (px: CGFloat) -> Double in shown.lowerBound + Double(min(max(0, (px - handleWidth) / inner), 1)) * span }
-            let startX = x(project.rangeStart), endX = x(project.rangeEnd)
+            let inner = max(1, geo.size.width - handleWidth - 3)        // room for the handle one side, the frame the other
+            let x = { (t: Double) -> CGFloat in leadPad + CGFloat((t - shown.lowerBound) / span) * inner }
+            let startX = x(project.clip.start), coverX = x(project.clip.cover)
             let top = tickArea
 
             ZStack(alignment: .topLeading) {
@@ -288,47 +332,59 @@ struct TrimBar: View {
                 // whole-video strip to the window made each of its pictures hundreds of points wide, 11-18:
                 // 「在加载的时候会变得很大一张」)
                 ZStack(alignment: .topLeading) {
-                    if let zoom = zoomStrip, zoom.window == shown {
-                        filmstrip(zoom.images, width: inner, height: startHeight).transition(.opacity)
+                    let video = filmed(shown)
+                    let videoX = x(video.lowerBound) - leadPad, videoWidth = max(0, x(video.upperBound) - x(video.lowerBound))
+                    if let zoom = startPictures, zoom.window == video {
+                        filmstrip(zoom.images, width: videoWidth, height: startHeight).offset(x: videoX).transition(.opacity)
                     } else {
-                        LoadingStrip(slots: 16).frame(width: inner, height: startHeight).transition(.opacity)
+                        LoadingStrip(slots: max(2, Int(16 * videoWidth / inner))).frame(width: videoWidth, height: startHeight)
+                            .offset(x: videoX).transition(.opacity)
                         // the last window's pictures where they belong in this one, until its own come (11-20: the row
-                        // widens as the search finds how far back it stays smooth, 「选起点又加载了一下」)
-                        if let zoom = zoomStrip { placedStrip(zoom, x: { x($0) - handleWidth }) }
+                        // widens as the start is pushed out, 「选起点又加载了一下」)
+                        if let zoom = startPictures { placedStrip(zoom, x: { x($0) - leadPad }) }
                     }
-                    Rectangle().fill(.black.opacity(0.55)).frame(width: max(0, startX - handleWidth), height: startHeight)
+                    let kept = project.trim
+                    nothing(kept.lowerBound > 0 ? "已裁掉" : "视频开头之前没有画面", from: shown.lowerBound,
+                            to: min(kept.lowerBound, shown.upperBound), x: { x($0) - leadPad })
+                    nothing(kept.upperBound < project.duration ? "已裁掉" : "视频结尾之后没有画面",
+                            from: max(kept.upperBound, shown.lowerBound), to: shown.upperBound, x: { x($0) - leadPad })
+                    // beyond the start: not played
+                    Rectangle().fill(.black.opacity(0.55))
+                        .frame(width: max(0, forward ? startX - leadPad : inner - (startX - leadPad)), height: startHeight)
+                        .offset(x: forward ? 0 : startX - leadPad)
                 }
                 .frame(width: inner, height: startHeight, alignment: .topLeading)
                 .clipped()
                 .background(Color.black.opacity(0.4))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
-                .offset(x: handleWidth, y: top)
+                .offset(x: leadPad, y: top)
                 .contentShape(Rectangle())
-                .gesture(startDrag(shown: shown))
+                .gesture(previewDrag(shown: shown))
+                .help("点按或拖动，在锁屏上预览这一帧；拖动黄色把手才改变起点")
 
                 // the chosen stretch, and its handle
-                UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 0, bottomTrailingRadius: 7, topTrailingRadius: 7)
+                UnevenRoundedRectangle(topLeadingRadius: forward ? 0 : 7, bottomLeadingRadius: forward ? 0 : 7,
+                                       bottomTrailingRadius: forward ? 7 : 0, topTrailingRadius: forward ? 7 : 0)
                     .strokeBorder(Color.yellow, lineWidth: 3)
-                    .frame(width: max(3, endX - startX + 3), height: startHeight)
-                    .offset(x: startX, y: top)
+                    .frame(width: max(3, abs(coverX - startX) + 3), height: startHeight)
+                    .offset(x: forward ? startX : coverX - 3, y: top)
                     .allowsHitTesting(false)
-                handle.offset(x: startX - handleWidth, y: top)
+                handle.offset(x: forward ? startX - handleWidth : startX, y: top)
                     .gesture(startDrag(shown: shown))
-                    .help("起点：从这里到封面整段都会播，离封面越近越平滑（I）")
+                    .help("起点：从这里到封面整段都会播，离封面越近越平滑")
                     .accessibilityElement()
                     .accessibilityLabel("起点")
-                    .accessibilityValue(clock(project.rangeStart))
+                    .accessibilityValue(clock(project.clip.start))
                     .accessibilityAdjustableAction { nudge(start: true, $0) }
-                playhead(at: x(project.playhead), height: startHeight).offset(y: top)
-                    .opacity(shown.contains(project.playhead) ? 1 : 0)
+                if let t = project.previewTime, shown.contains(t) { previewLine(at: x(t), height: startHeight).offset(y: top) }
 
                 zoneBar(shown: shown, x: x)
                     .frame(width: inner, height: zoneHeight)
-                    .offset(x: handleWidth, y: top + startHeight + zoneGap)
+                    .offset(x: leadPad, y: top + startHeight + zoneGap)
 
                 if let i = hoverTick, dragging == nil { tickBubble(i, x: x, width: geo.size.width) }
-                if let f = hoverZone, dragging == nil {
-                    zoneBubble(at: shown.lowerBound + f * span, x: handleWidth + CGFloat(f) * inner, top: top)
+                if let f = hoverZone, dragging == nil, !shownBands().isEmpty {
+                    zoneBubble(at: shown.lowerBound + f * span, x: leadPad + CGFloat(f) * inner, top: top)
                 }
             }
             .coordinateSpace(name: "start")
@@ -338,16 +394,20 @@ struct TrimBar: View {
         .task(id: startZoomed ? frozenWindow : nil) {
             // zoomed in on the start: pictures for that window, once it settles while panning
             guard startZoomed, let window = frozenWindow, let asset = project.previewAsset else { return }
+            let opened = project.sourceURL
             try? await Task.sleep(for: .milliseconds(150))
             if Task.isCancelled { return }
-            let images = await PreviewImages.filmstrip(of: asset, from: window.lowerBound, to: window.upperBound, count: 16)
-            if !Task.isCancelled, !images.isEmpty { withAnimation(.easeOut(duration: 0.2)) { zoomStrip = (window, images) } }
+            let video = filmed(window)
+            let images = await PreviewImages.filmstrip(of: asset, from: video.lowerBound, to: video.upperBound,
+                                                       count: pictures(for: video, of: window))
+            if !Task.isCancelled, !images.isEmpty { withAnimation(.easeOut(duration: 0.2)) { zoomStrip = (opened, video, images) } }
         }
-        .task(id: zoomWindow) {
+        // the filmed part too: widening the kept part leaves the window where it is
+        .task(id: StripKey(video: project.sourceURL, window: zoomWindow, filmed: filmed(zoomWindow))) {
             // pictures for the window, after the range has stopped moving
             guard project.previewAsset != nil else { return }
-            let target = zoomWindow
-            if zoomStrip?.window == target { return }
+            let window = zoomWindow, target = filmed(window), opened = project.sourceURL
+            if startPictures?.window == target { return }
             try? await Task.sleep(for: .milliseconds(250))
             // from the 4K original, after the cover's first picture (the decoder does one thing at a time at full speed);
             // from the editing copy, at once (11-20 「动完封面之后，选起点种的预览图不能马上出吗？」)
@@ -355,38 +415,84 @@ struct TrimBar: View {
                 try? await Task.sleep(for: .milliseconds(100))
             }
             guard !Task.isCancelled, let asset = project.previewAsset else { return }
-            let images = await PreviewImages.filmstrip(of: asset, from: target.lowerBound, to: target.upperBound, count: 16)
-            if !Task.isCancelled, !images.isEmpty { withAnimation(.easeOut(duration: 0.2)) { zoomStrip = (target, images) } }
+            let images = await PreviewImages.filmstrip(of: asset, from: target.lowerBound, to: target.upperBound,
+                                                       count: pictures(for: target, of: window))
+            if !Task.isCancelled, !images.isEmpty { withAnimation(.easeOut(duration: 0.2)) { zoomStrip = (opened, target, images) } }
         }
     }
 
-    /// The start handle (or the start row) dragged: the start follows the pointer on a scale that stays put. Past the
-    /// left end the row widens (zoomed in, it pans), by how far the pointer moved each time; held still, it zooms in on
-    /// the start for picking one source frame, and zooms back out on release (like the cover row, like Photos).
+    /// As many pictures as fill the filmed part of a window the way 16 fill a whole one.
+    private func pictures(for part: ClosedRange<Double>, of window: ClosedRange<Double>) -> Int {
+        let share = (part.upperBound - part.lowerBound) / max(0.001, window.upperBound - window.lowerBound)
+        return max(2, Int((16 * share).rounded(.up)))
+    }
+
+    /// A stretch of the row with no video under it.
+    @ViewBuilder
+    private func nothing(_ words: String, from: Double, to: Double, x: (Double) -> CGFloat) -> some View {
+        if to - from > 1e-6 {
+            let width = max(0, x(to) - x(from))
+            ZStack {
+                Rectangle().fill(.black.opacity(0.35))
+                if width > 160 { Text(words).font(.caption2).foregroundStyle(.tertiary) }
+            }
+            .frame(width: width, height: startHeight)
+            .offset(x: x(from))
+            .allowsHitTesting(false)
+        }
+    }
+
+    /// A click or a drag on the start row's pictures: the frame under the pointer on the lock screen, as a still; the
+    /// start and the cover stay (`Project.preview(at:)`).
+    private func previewDrag(shown: ClosedRange<Double>) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named("start"))
+            .onChanged { g in
+                let px = g.location.x - leadPad, inner = max(1, startRowWidth)
+                project.preview(at: shown.lowerBound + Double(min(max(0, px / inner), 1)) * (shown.upperBound - shown.lowerBound))
+            }
+    }
+
+    /// The start handle dragged: the start follows the pointer on a scale that stays put. Past the
+    /// far edge (away from the cover) the row widens (zoomed in, it pans), by how far the pointer moved each time; held
+    /// still, it zooms in on the start for picking one source frame, and zooms back out on release (like the cover row,
+    /// like Photos).
     private func startDrag(shown: ClosedRange<Double>) -> some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .named("start"))
             .onChanged { g in
                 if dragging == nil {
                     begin(.start)
                     frozenWindow = shown
-                    project.startIsAuto = false
-                    lastX = g.location.x - handleWidth
+                    lastX = g.location.x - leadPad
                 }
                 let inner = max(1, startRowWidth)
-                let px = g.location.x - handleWidth, previousX = lastX
+                let px = g.location.x - leadPad, previousX = lastX
                 lastX = px
                 if !startZoomed, holdTimer == nil || abs(px - holdX) > 3 { holdStartStill(at: px) }
                 guard var window = frozenWindow else { return }
-                let cover = project.rangeEnd
+                let cover = project.clip.cover
                 let span = window.upperBound - window.lowerBound
-                if px < 0, px < previousX {
-                    let push = Double((min(previousX, 0) - px) / inner) * span
-                    let lo = max(0, window.lowerBound - push)
-                    window = startZoomed ? lo...(lo + span) : lo...window.upperBound
-                } else if startZoomed, px > inner, px > previousX {
-                    let push = Double((px - max(previousX, inner)) / inner) * span
-                    let hi = min(cover, window.upperBound + push)
-                    window = (hi - span)...hi
+                // how far the pointer moved this time beyond the left and the right end of the row
+                let beyondLeft = px < 0 && px < previousX ? Double((min(previousX, 0) - px) / inner) * span : 0
+                let beyondRight = px > inner && px > previousX ? Double((px - max(previousX, inner)) / inner) * span : 0
+                let outward = forward ? beyondLeft : beyondRight, inward = forward ? beyondRight : beyondLeft
+                if outward > 0 {
+                    // never past the video's end on that side, and never back from where the row already is
+                    if forward {
+                        let lo = min(window.lowerBound, max(project.trim.lowerBound, window.lowerBound - outward))
+                        window = startZoomed ? lo...(lo + span) : lo...window.upperBound
+                    } else {
+                        let hi = max(window.upperBound, min(project.trim.upperBound, window.upperBound + outward))
+                        window = startZoomed ? (hi - span)...hi : window.lowerBound...hi
+                    }
+                } else if startZoomed, inward > 0 {
+                    // back toward the cover, no farther than it
+                    if forward {
+                        let hi = min(cover, window.upperBound + inward)
+                        window = (hi - span)...hi
+                    } else {
+                        let lo = max(cover, window.lowerBound - inward)
+                        window = lo...(lo + span)
+                    }
                 }
                 frozenWindow = window
                 var t = window.lowerBound + Double(min(max(0, px / inner), 1)) * (window.upperBound - window.lowerBound)
@@ -394,11 +500,11 @@ struct TrimBar: View {
                     let fps = max(1, project.source?.frameRate ?? 30)
                     t = ((t * fps).rounded(.down) + 0.5) / fps
                 }
-                project.rangeStart = max(0, min(t, cover - project.minSpan))
+                project.moveStart(to: t)
                 if fromLock {
-                    project.scrub(at: project.rangeStart)                   // the start's picture while it is dragged
+                    project.scrub(at: project.clip.start)                   // the start's picture while it is dragged
                 } else {
-                    project.seek(to: project.rangeStart)
+                    project.seek(to: project.clip.start)
                 }
             }
             .onEnded { _ in end("调整起点") }
@@ -415,21 +521,23 @@ struct TrimBar: View {
             let inner = max(1, startRowWidth), fps = max(1, project.source?.frameRate ?? 30)
             let span = min(window.upperBound - window.lowerBound, Double(inner / pointsPerFrame) / fps)
             guard span < (window.upperBound - window.lowerBound) * 0.8 else { return }       // already that fine
-            let cover = project.rangeEnd
-            let lo = min(max(0, project.rangeStart - Double(min(max(0, lastX / inner), 1)) * span), cover - span)
+            let cover = project.clip.cover
+            var lo = project.clip.start - Double(min(max(0, lastX / inner), 1)) * span
+            lo = forward ? min(max(project.trim.lowerBound, lo), cover - span) : max(min(lo, project.trim.upperBound - span), cover)
             withAnimation(.spring(duration: 0.35)) { frozenWindow = lo...(lo + span); startZoomed = true }
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         }
     }
 
     /// Where the planned frames are: the plan's times, or while a moved start's plan is still coming, the same pattern
-    /// stretched from the new start to the cover, so the marks follow the handle (11-20 「10帧在时间轴上的标记没有实时
+    /// stretched from the cover to the new start, so the marks follow the handle (11-20 「10帧在时间轴上的标记没有实时
     /// 跟随时间轴」). The plan's own times replace them when it is in.
     private var tickTimes: [Double] {
         let times = project.times
-        guard !project.planIsCurrent, let first = times.first, let last = times.last, last - first > 1e-6 else { return times }
-        let scale = (last - project.rangeStart) / (last - first)
-        return times.map { last - (last - $0) * scale }
+        guard !project.planIsCurrent, let first = times.first, let last = times.last, abs(last - first) > 1e-6 else { return times }
+        // the shown plan's first frame onto the start, its last onto the cover (also right after switching direction)
+        let cover = project.clip.cover, scale = (project.clip.start - cover) / (first - last)
+        return times.map { cover + ($0 - last) * scale }
     }
 
     /// The 11 planned frames above the start row; the cover is the tall yellow one. Pointing at one shows its picture,
@@ -473,16 +581,14 @@ struct TrimBar: View {
 
     /// How the animation feels for a start at `t`: the same thresholds as the sidebar (SegmentPlanner.Feel).
     private func zone(at t: Double) -> Zone {
-        guard t <= project.rangeEnd, let band = shownBands().first(where: { t >= $0.from - 0.005 }) else { return .unknown }
+        guard let band = shownBands().first(where: { t >= $0.from - 0.005 && t <= $0.to + 0.005 }) else { return .unknown }
         return zone(band.feel)
     }
 
-    /// The bands the bar shows: none while the cover moves or its search has not reached the start row's default window
-    /// yet; then all of them at once.
+    /// The bands the bar shows: what 「找最顺的起点」 found for this cover, none while the cover moves.
     private func shownBands() -> [SegmentPlanner.FeelBand] {
-        guard !coverIsMoving, let bands = project.feelBands, let farthest = bands.last else { return [] }
-        let cover = project.rangeEnd
-        return farthest.from <= max(0, cover - SegmentPlanner.startReach) + 1e-6 ? bands : []
+        guard !coverIsMoving, let bands = project.feelBands else { return [] }
+        return bands
     }
 
     private func zone(_ feel: SegmentPlanner.Feel) -> Zone {
@@ -507,23 +613,22 @@ struct TrimBar: View {
         case .smooth: "平滑"
         case .jumpy: "略有跳动"
         case .flashy: "跳动明显"
-        case .unknown: "还在计算"
+        case .unknown: "没有量过"
         }
     }
 
-    /// The colour bar: one piece, shown whole once its stretch is measured (with the picture and the automatic start);
-    /// until then, and past what is measured when the row is widened, a placeholder that says it is still being worked
-    /// out (11-20, the user: 「橙色和绿色的颜色会从各自的起点出发而不是作为一个整体」「颜色条的出现时机也让人很奇怪」).
+    /// The colour bar: empty until 「找最顺的起点」 has run for this cover, then one piece over what it measured (11-20,
+    /// the user: 「橙色和绿色的颜色会从各自的起点出发而不是作为一个整体」「颜色条的出现时机也让人很奇怪」: it comes only when
+    /// asked for, and whole); while it runs, a placeholder that says so.
     private func zoneBar(shown: ClosedRange<Double>, x: @escaping (Double) -> CGFloat) -> some View {
         let lo = shown.lowerBound, hi = shown.upperBound
         let origin = x(lo), width = x(hi) - x(lo)
-        let all = shownBands()
-        let bands: [(from: Double, to: Double, zone: Zone)] = all.compactMap { b in
+        let bands: [(from: Double, to: Double, zone: Zone)] = shownBands().compactMap { b in
             let from = max(b.from, lo), to = min(b.to, hi)
             return to > from ? (from, to, zone(b.feel)) : nil
         }
-        // the part not measured (yet): everything, or what lies past the measured stretch
-        let pendingTo = all.last.map { min(hi, max(lo, $0.from)) } ?? hi
+        let searching = project.searching != nil
+        let video = filmed(shown)
         return ZStack(alignment: .topLeading) {
             if !bands.isEmpty {
                 ZStack(alignment: .topLeading) {
@@ -534,9 +639,9 @@ struct TrimBar: View {
                     }
                 }
                 .transition(.opacity)
-            }
-            if pendingTo > lo + 1e-6 {
-                PendingBar().frame(width: max(0, x(pendingTo) - origin), height: zoneHeight).transition(.opacity)
+            } else if searching {
+                PendingBar().frame(width: max(0, x(video.upperBound) - x(video.lowerBound)), height: zoneHeight)
+                    .offset(x: x(video.lowerBound) - origin).transition(.opacity)
             }
         }
         .frame(width: width, height: zoneHeight, alignment: .topLeading)
@@ -600,22 +705,24 @@ struct TrimBar: View {
         .frame(width: width, height: height, alignment: .leading)
     }
 
-    private func playhead(at px: CGFloat, height: CGFloat) -> some View {
+    /// Where the frame previewed on the lock screen is.
+    private func previewLine(at px: CGFloat, height: CGFloat) -> some View {
         Capsule().fill(.white).frame(width: 2, height: height + 6)
             .shadow(color: .black.opacity(0.45), radius: 2)
             .offset(x: px - 1, y: -3)
-            .opacity(project.viewMode == .source ? 1 : 0)
             .allowsHitTesting(false)
     }
 
     private var handle: some View {
-        UnevenRoundedRectangle(topLeadingRadius: 7, bottomLeadingRadius: 7, bottomTrailingRadius: 0, topTrailingRadius: 0)
+        UnevenRoundedRectangle(topLeadingRadius: forward ? 7 : 0, bottomLeadingRadius: forward ? 7 : 0,
+                               bottomTrailingRadius: forward ? 0 : 7, topTrailingRadius: forward ? 0 : 7)
             .fill(Color.yellow)
             .frame(width: handleWidth, height: startHeight)
-            .overlay(Image(systemName: "chevron.compact.left")
+            .overlay(Image(systemName: forward ? "chevron.compact.left" : "chevron.compact.right")
                 .font(.system(size: 13, weight: .bold)).foregroundStyle(.black.opacity(0.7)))
+            // 26 pt wide to point at, not just the 14 drawn
             .contentShape(Rectangle().inset(by: -6))
-            .resizeCursor()
+            .trimHandleCursor(leading: forward)
     }
 
     @ViewBuilder
@@ -654,8 +761,9 @@ struct TrimBar: View {
     /// Neither drag switches views (11-12: dragging the cover in the lock-screen view jumped to the video and back):
     /// in the lock-screen view the picked cover shows on the lock screen, in the video view the video follows.
     private func begin(_ what: Drag) {
+        project.endPreview()
         dragging = what
-        coverAtBegin = project.rangeEnd
+        coverAtBegin = project.clip.cover
         spanAtBegin = project.span
         fromLock = project.viewMode == .lockScreen
         project.pause()
@@ -670,10 +778,10 @@ struct TrimBar: View {
             try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled, dragging == .cover, fine == nil else { return }
             // the seconds around the cover, `pointsPerFrame` per frame, placed so the cover stays under the pointer
-            let total = max(project.duration, 0.001), w = max(1, coverRowWidth)
+            let kept = project.trim, w = max(1, coverRowWidth)
             let fps = max(1, project.source?.frameRate ?? 30)
-            let span = min(total, Double(w / pointsPerFrame) / fps)
-            let lo = min(max(0, project.rangeEnd - Double(min(max(0, lastX / w), 1)) * span), total - span)
+            let span = min(kept.upperBound - kept.lowerBound, Double(w / pointsPerFrame) / fps)
+            let lo = min(max(kept.lowerBound, project.clip.cover - Double(min(max(0, lastX / w), 1)) * span), kept.upperBound - span)
             let window = lo...(lo + span)
             withAnimation(.spring(duration: 0.35)) { fine = window }
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
@@ -686,7 +794,7 @@ struct TrimBar: View {
         withAnimation(.spring(duration: 0.35)) { fine = nil }
         fineStrip = nil
         // the cover's picture stays until the new plan shows it; the start's goes, back to the cover
-        if fromLock { project.endScrub(keepPicture: dragging == .cover && project.rangeEnd != coverAtBegin) }
+        if fromLock { project.endScrub(keepPicture: dragging == .cover && project.clip.cover != coverAtBegin) }
         project.endEdit(undoName)
         // planned while the start rested: play it now (otherwise it plays when its plan comes in)
         if fromLock, dragging == .start, project.planIsCurrent { project.wakeCount += 1 }
@@ -699,10 +807,9 @@ struct TrimBar: View {
         let d = (direction == .increment ? 1.0 : -1.0) / max(1, project.source?.frameRate ?? 30)
         project.beginEdit()
         if start {
-            project.startIsAuto = false
-            project.rangeStart = min(max(0, project.rangeStart + d), project.rangeEnd - project.minSpan)
+            project.moveStart(to: project.clip.start + d)
         } else {
-            project.moveCover(to: project.rangeEnd + d)
+            project.moveCover(to: project.clip.cover + d)
         }
         project.endEdit(start ? "调整起点" : "调整封面")
     }
@@ -714,7 +821,7 @@ struct TrimBar: View {
 }
 
 /// Empty picture slots with a light sweeping across them, while a strip's pictures are decoded.
-private struct LoadingStrip: View {
+struct LoadingStrip: View {
     let slots: Int
     @State private var phase: CGFloat = -0.3
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

@@ -21,7 +21,7 @@ final class Project {
         case failed(String)
     }
 
-    /// What the canvas shows: the result on a lock screen, or the source (to scrub, trim and frame the crop).
+    /// What the canvas shows: the result on a lock screen (the 壁纸 view), or the source (the 视频 view: to trim it and frame the crop).
     enum ViewMode: String, CaseIterable, Identifiable {
         case lockScreen, source
         var id: Self { self }
@@ -30,11 +30,16 @@ final class Project {
     var phase: Phase = .empty
     var sourceURL: URL?
     var source: FrameSource?
+    /// The open video is a music cover with its side file (`MusicCover`): it opened on its back half.
+    private(set) var isMusicCover = false
     var player: AVPlayer?
     var duration: Double = 0
     var playhead: Double = 0
     var isPlaying = false
-    var viewMode: ViewMode = .lockScreen
+    var viewMode: ViewMode = .source {
+        // switching to 壁纸 confirms the trim: coming back, the stretch as it is now is what a trim can give back
+        didSet { if viewMode == .lockScreen { trimBase = nil } }
+    }
     /// Evenly spaced pictures of the whole source, for the trim bar.
     var filmstrip: [CGImage] = []
     /// Bumped after each successful export so the canvas can show a short confirmation.
@@ -50,6 +55,7 @@ final class Project {
     }
 
     func wake() {
+        endPreview()
         viewMode = .lockScreen
         wakeCount += 1
     }
@@ -63,13 +69,16 @@ final class Project {
     }
 
     /// How long a stretch the 10 frames cover, and how much faster than real time the lock screen plays it.
-    var span: Double { max(0, rangeEnd - rangeStart) }
+    var span: Double { clip.span }
     var speedUp: Double { span / LockScreen.playSeconds }
 
-    /// The start is earlier than the smoothest one: the bar marks that part as what makes it jumpy.
+    /// Where the start lies, as the person reads the timeline: before the cover forward, after it in reverse.
+    var startSide: String { clip.direction == .forward ? "封面前" : "封面后" }
+
+    /// The start is farther from the cover than the smoothest one found: the bar marks that part as what makes it jumpy.
     var beyondSmooth: Bool {
         guard let smoothStart else { return false }
-        return rangeStart < smoothStart - 0.02
+        return abs(clip.cover - clip.start) > abs(clip.cover - smoothStart) + 0.02
     }
 
     var verdict: Verdict? {
@@ -77,13 +86,17 @@ final class Project {
         // the tail is pulled onto the cover, so this only happens when the mixing could not get there
         if report.lastStep > WindowAnalysis.lastStepKnownLimit {
             return Verdict(level: .bad, title: "动画可能无法开启",
-                           advice: "封面前的最后一步变化过大，锁屏可能只显示静态图像。把起点往封面拖近一些。")
+                           advice: "进封面的最后一步变化过大，锁屏可能只显示静态图像。把起点往封面拖近一些。")
         }
-        let back = smoothStart.map { String(format: "%.1f", max(0, rangeEnd - $0)) }
-        // already at the smoothest start: nothing to drag to, say it is the content
-        let fix = beyondSmooth
-            ? (back.map { "想要平滑，把起点拖到绿色标记处（封面前 \($0) 秒），或点按「回到最顺的起点」。" } ?? "起点越靠近封面越顺。")
-            : "这已经是这个封面最顺的取法，画面本身变化很快，手机上会看到一点跳动。"
+        let fix: String
+        if let smoothStart {
+            // already at the smoothest start: nothing to drag to, say it is the content
+            fix = beyondSmooth
+                ? String(format: "想要平滑，把起点拖到绿色处（%@ %.1f 秒），或点按「回到最顺的起点」。", startSide, abs(clip.cover - smoothStart))
+                : "这已经是这个封面最顺的取法，画面本身变化很快，手机上会看到一点跳动。"
+        } else {
+            fix = "点「找最顺的起点」，或把起点拖近封面。"
+        }
         switch feel {
         case .flashy:
             return Verdict(level: .bad, title: "跳动明显",
@@ -196,22 +209,16 @@ final class Project {
     /// `refineScrub` is inside a seek of `exactPlayer`.
     private var exactSeeking = false
     private var proxyTask: Task<Void, Never>?
-    /// The editing copy for `source` is being made (or looked up): the farthest tier of the start search waits for it.
-    private var copyComing = false
-    /// Held while the person drags or the start search looks near the cover: the copy then pauses (`DecodeGate`). The
-    /// decoder does one stream at full speed, two each at half: 11-20 on 香港天际线 (no copy yet) the smoothest start came
-    /// at 36 s with the copy made alongside, at 26 s with it waiting, and the copy only 6 s later (68 s).
+    /// Held while the person drags, waits for a picture or for 「找最顺的起点」: the copy then pauses (`DecodeGate`).
+    /// The decoder does one stream at full speed, two each at half: 11-20 on 香港天际线 (no copy yet) the smoothest start
+    /// came at 36 s with the copy made alongside, at 26 s with it waiting, and the copy only 6 s later (68 s).
     private var copyGate = DecodeGate()
-    /// No picture yet for the current cover (or crop): the trim bar's pictures and the copy wait for it.
+    /// No picture yet for the current choices: the trim bar's pictures and the copy wait for it.
     private var awaitingPreview = false {
         didSet { updateCopyGate() }
     }
-    /// `runPlan` is measuring near the cover (not waiting for the copy for the farthest tier).
-    private var searchingNear = false {
-        didSet { updateCopyGate() }
-    }
     private var planGeneration = 0
-    private func updateCopyGate() { copyGate.isHeld = awaitingPreview || searchingNear || editStart != nil }
+    private func updateCopyGate() { copyGate.isHeld = awaitingPreview || searching != nil || editStart != nil }
     /// Held from opening a video until its copy is made: a window behind others gets App Nap, which stretched the
     /// copy's short waits about tenfold (11-18: 44 s from the command line, over 8 minutes in the app).
     private var importActivity: NSObjectProtocol?
@@ -224,13 +231,36 @@ final class Project {
     var canExport: Bool { source != nil && !isBusy && !frames.isEmpty && blockedReason == nil }
 
     // choices
-    var rangeStart: Double = 0 { didSet { if oldValue != rangeStart { replan() } } }
-    /// The start follows the cover, at the farthest still smooth point, until the person moves it themselves.
-    var startIsAuto = true {
-        // a start set by hand is not waiting for anything (review: the export waited, the hint stayed)
-        didSet { if !startIsAuto { startIsSettling = false } }
+    /// The stretch of the video the animation plays and which way: it stops on the stretch's later end forward, on its
+    /// earlier end in reverse (user 12-01: switching direction keeps the time range). Nothing but the person moves it.
+    private(set) var clip = ClipRange(cover: 0, limits: .init(duration: 0, frameRate: 30)) {
+        didSet { if oldValue != clip { clipChanged(from: oldValue) } }
     }
-    var rangeEnd: Double = 0 { didSet { if oldValue != rangeEnd { replan() } } }
+    var limits: ClipRange.Limits { .init(duration: duration, frameRate: source?.frameRate ?? 30, bounds: trim) }
+    /// The kept part of the source (裁剪视频, user 12-01: 「裁剪完了之后锁屏tab就只能应用这部分」): the stretch, the cover and
+    /// the start stay in it. A new video keeps all of it. Changed by `changeTrim`, undo and opening a video; whichever it
+    /// is, a frame being previewed may now be cut away and a search may be measuring toward the old end.
+    private(set) var trim: ClosedRange<Double> = 0...0 {
+        didSet {
+            guard oldValue != trim else { return }
+            endPreview()
+            if let searching, searching != searchKey { cancelSearch() }
+        }
+    }
+    /// The stretch as it was picked before this visit to 视频 began trimming (user 12-02: 「即使拖动后再动画范围之内了，也要能返回，
+    /// 等切换到锁屏之后算确认」): every trim fits this one into the kept part, so a handle dragged back gives the stretch back.
+    /// nil until a trim changes something; dropped by switching to 壁纸, by undo, and by any change to the stretch other than
+    /// the trim's own.
+    private var trimBase: ClipRange?
+    /// The person has set the animation themselves (start, cover or direction) since the video opened. Until then 视频 does
+    /// not mark the stretch (a default is not a pick) and a trim handle does not stick to it.
+    private(set) var animationPicked = false
+    /// The stretch is being changed by a trim or by undoing one, which is not a pick.
+    private var clipFromTrim = false
+    /// The source time shown as a still on the lock screen (a click in the start row), nil when none: see `preview(at:)`.
+    var previewTime: Double?
+    /// Pictures of the kept part for the cover row, once trimmed (`TrimBar`).
+    var keptStrip: (window: ClosedRange<Double>, images: [CGImage])?
     var preset: ScreenPreset = .iphone {
         didSet {
             guard oldValue != preset else { return }
@@ -262,12 +292,28 @@ final class Project {
         registerUndo("更改尺寸") { key == "customWidth" ? ($0.customWidth = old) : ($0.customHeight = old) }
         replan()
     }
-    var mode: ReframeMode = .squeeze {
+    /// 画面: 完整 (squeeze), 铺满 (crop) or 模糊补边 (the whole kept part, uncut and undistorted, with its own blurred fill
+    /// around it: `FitFill`, the engine's defaults). The last is not a `ReframeMode`: the planner, the checks and the
+    /// crop box see it as 完整 (the whole kept part); only the pictures and the export add the fill.
+    enum Fit: String { case squeeze, crop, blurFill }
+    var fit: Fit = .squeeze {
         didSet {
-            guard oldValue != mode else { return }
-            registerUndo("更改显示方式") { $0.mode = oldValue }
+            guard oldValue != fit else { return }
+            registerUndo("更改显示方式") { $0.fit = oldValue }
             replan()
         }
+    }
+    /// `fit` as the planner and the crop box see it.
+    var mode: ReframeMode {
+        get { fit == .crop ? .crop : .squeeze }
+        set { fit = newValue == .crop ? .crop : .squeeze }
+    }
+    /// The fill's previews on a reduced canvas, the geometry built once per canvas and kept part.
+    nonisolated let fillPreview = FitFillPreview()
+    /// For 模糊补边: the preview renderer and the kept part's size in source pixels (what the export's canvas is for).
+    private var blurFill: (preview: FitFillPreview, picture: CGSize)? {
+        guard fit == .blurFill, let areaSize else { return nil }
+        return (fillPreview, areaSize)
     }
     var focusX: Double = 0.5 { didSet { if oldValue != focusX { replan() } } }
     var focusY: Double = 0.5 { didSet { if oldValue != focusY { replan() } } }
@@ -284,22 +330,56 @@ final class Project {
     var times: [Double] = []
     var frames: [CGImage] = []
     var report: WindowReport?
+    /// The direction `times` and `frames` play in: the current one, or the last one's while a new plan is coming.
+    private(set) var shownDirection = PlayDirection.forward
     /// Mixing toward the cover per frame (what the export does), and how the planned stretch will feel.
     var blend: [Double] = []
     var feel: SegmentPlanner.Feel?
-    /// The farthest start that still looks smooth for the current cover and crop, as far back as the search has measured
-    /// so far (`searchIsComplete`; nil until the nearest tier is measured).
-    var smoothStart: Double?
-    /// How each start feels, 0:00 to the cover (same cover and crop as `smoothStart`), for the colour bar under the start
-    /// row: bands, not two thresholds, because how far back says little about how it feels (11-18 GTA logo: 5.6 s back
-    /// was smooth where 3 s back was not, and the bar said red next to a sidebar saying 平滑). Found after the plan, so
-    /// it never delays the preview.
-    var feelBands: [SegmentPlanner.FeelBand]?
-    /// The cover that `smoothStart`, `feelBands` and `times` were worked out for; nil while a new cover's are. The trim
-    /// bar compares it with `rangeEnd` to know when what it shows of them is stale (11-18 review: one place for
-    /// dragging, waiting for the plan and a failed plan).
+    /// What 「找最顺的起点」 found for one cover, direction and framing: the farthest still smooth start, and how every
+    /// start on the way there feels (the colour bar under the start row: bands, not two thresholds, because how far from
+    /// the cover says little about how it feels, 11-18 GTA logo: 5.6 s back was smooth where 3 s back was not).
+    struct SmoothResult {
+        var start: Double
+        var bands: [SegmentPlanner.FeelBand]
+    }
+    struct SearchKey: Hashable {
+        var coverFrame: Int
+        var direction: PlayDirection
+        var crop: [Double]
+        /// The end of the kept part the starts go toward.
+        var bound: Double
+    }
+    /// Kept for this video: coming back to a cover (undo) shows its answer again without searching.
+    private var searched: [SearchKey: SmoothResult] = [:]
+    /// The search the button is running, nil when none.
+    private(set) var searching: SearchKey? {
+        didSet { updateCopyGate() }
+    }
+    private var searchTask: Task<Void, Never>?
+    /// Why the last search failed, nil when it worked.
+    var searchFailed: String?
+    private func frameNumber(_ t: Double) -> Int { Int((t * max(1, source?.frameRate ?? 30) + 1e-6).rounded(.down)) }
+    private var searchKey: SearchKey? {
+        guard source != nil else { return nil }
+        let c = cropFraction
+        return SearchKey(coverFrame: frameNumber(clip.cover), direction: clip.direction,
+                         crop: [c.minX, c.minY, c.width, c.height].map { Double($0) },
+                         bound: clip.direction == .forward ? trim.lowerBound : trim.upperBound)
+    }
+    /// The answer for the current cover, direction and framing, nil until the button found it.
+    var smoothResult: SmoothResult? { searchKey.flatMap { searched[$0] } }
+    var smoothStart: Double? { smoothResult?.start }
+    var feelBands: [SegmentPlanner.FeelBand]? { smoothResult?.bands }
+    /// The start is the smoothest one found.
+    var isAtSmoothStart: Bool {
+        guard let smoothStart else { return false }
+        return frameNumber(clip.start) == frameNumber(smoothStart)
+    }
+    /// The cover that the pictures shown belong to; nil while a new video's are coming. The trim bar compares it with the
+    /// clip's cover to know when what it shows of the plan is stale (11-18 review: one place for dragging, waiting for
+    /// the plan and a failed plan).
     var answeredCover: Double?
-    var answersAreStale: Bool { answeredCover != rangeEnd }
+    var answersAreStale: Bool { answeredCover != clip.cover }
 
     /// While the cover or the start is dragged in the lock-screen view: the source frame under the pointer, framed like
     /// the wallpaper, shown on the lock screen instead of switching to the video view (11-12: the view switch jumped;
@@ -326,6 +406,7 @@ final class Project {
         isScrubbing = true
         // frame by frame, most pointer events land on the frame already shown: seeking there again only waits
         if t == scrubShown, !scrubSeeking { return }
+        exactShown = false              // the copy is about to move: the original's older frame must not stay over it in 视频
         scrubPending = t
         if !scrubSeeking { chaseScrub() }
     }
@@ -350,14 +431,14 @@ final class Project {
         let generation = scrubGeneration
         let target = CMTime(seconds: t, preferredTimescale: 600)
         let turns = source.quarterTurns
-        let framing = (aspect: aspect, mode: mode, focus: CGPoint(x: focusX, y: focusY), area: area)
+        let framing = (aspect: aspect, mode: mode, focus: CGPoint(x: focusX, y: focusY), area: area, fill: blurFill)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor in
                 guard let self else { return }
                 if finished, self.scrubGeneration == generation, let buffer = await Self.waitForFrame(output, at: target) {
                     let image = await Task.detached(priority: .userInitiated) {
                         Self.scrubPicture(buffer, quarterTurns: turns, aspect: framing.aspect, mode: framing.mode, focus: framing.focus,
-                                          area: framing.area)
+                                          area: framing.area, fill: framing.fill)
                     }.value
                     if self.scrubGeneration == generation, let image {
                         self.scrubFrame = image; self.scrubShown = t
@@ -386,7 +467,7 @@ final class Project {
     /// original's frame in its place (#0033: picking one exact frame).
     private func refineScrub(_ t: Double, generation: Int) {
         guard let exactPlayer, let item = exactPlayer.currentItem, let source else { return }
-        let framing = (aspect: aspect, mode: mode, focus: CGPoint(x: focusX, y: focusY), area: area)
+        let framing = (aspect: aspect, mode: mode, focus: CGPoint(x: focusX, y: focusY), area: area, fill: blurFill)
         let turns = source.quarterTurns
         exactTask?.cancel()
         exactTask = Task { [weak self] in
@@ -406,10 +487,14 @@ final class Project {
             let finished = await exactPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
             self.exactSeeking = false
             if !self.isScrubbing { self.detachExactOutput() }          // the drag ended meanwhile (see `endScrub`)
+            // not while a newer position is being sought: `chaseScrub` has already taken it off `scrubPending`
+            if finished, self.scrubGeneration == generation, self.scrubShown == t, self.scrubPending == nil, !self.scrubSeeking {
+                self.exactShown = true
+            }
             guard finished, !Task.isCancelled, let buffer = await Self.waitForFrame(output, at: target) else { return }
             let image = await Task.detached(priority: .userInitiated) {
                 Self.scrubPicture(buffer, quarterTurns: turns, aspect: framing.aspect, mode: framing.mode, focus: framing.focus,
-                                  area: framing.area)
+                                  area: framing.area, fill: framing.fill)
             }.value
             if self.scrubGeneration == generation, self.scrubShown == t, let image { self.scrubFrame = image }
         }
@@ -426,13 +511,18 @@ final class Project {
     }
 
     /// The frame upright (the buffer is as stored, before the track's rotation), cropped and squeezed like the
-    /// wallpaper preview, 480 wide like the plan's frames. Off the main thread.
+    /// wallpaper preview, 480 wide like the plan's frames; with `fill`, the plan's canvas with the blurred fill (the
+    /// same renderer). Off the main thread.
     private nonisolated static func scrubPicture(_ buffer: CVPixelBuffer, quarterTurns: Int, aspect: Double, mode: ReframeMode,
-                                                 focus: CGPoint, area: CGRect) -> CGImage? {
+                                                 focus: CGPoint, area: CGRect,
+                                                 fill: (preview: FitFillPreview, picture: CGSize)? = nil) -> CGImage? {
         let orientation: CGImagePropertyOrientation = [.up, .right, .down, .left][((quarterTurns % 4) + 4) % 4]
         var image = CIImage(cvPixelBuffer: buffer).oriented(orientation)
         image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
         let w = image.extent.width, h = image.extent.height
+        if let fill {
+            return FillScrub.picture(image, area: area, aspect: aspect, preview: fill.preview, picture: fill.picture, context: scrubContext)
+        }
         let plan = Reframe.plan(sourceSize: CGSize(width: w, height: h), aspect: aspect, mode: mode, focus: focus, area: area)
         let crop = plan.cropRect                                       // top-left origin; Core Image counts from the bottom
         let outW = 480.0, outH = (outW * Double(plan.coverSize.height) / Double(plan.coverSize.width)).rounded()
@@ -469,8 +559,6 @@ final class Project {
         exactPlayer?.currentItem?.remove(output)
         exactOutput = nil
     }
-    private var smoothKey: SmoothKey?
-    private struct SmoothKey: Equatable { var cover: Double; var crop: CGRect }
     var lastExport: BuildResult?
     var notice: String?
     /// Why the last analysis failed (shown in place, with a retry), nil when it worked.
@@ -505,14 +593,13 @@ final class Project {
 
     /// What a trim or crop drag changes.
     struct Edit: Equatable {
-        var rangeStart, rangeEnd, focusX, focusY: Double
+        var clip: ClipRange
+        var focusX, focusY: Double
         var area: CGRect
-        var startIsAuto: Bool
+        var trim: ClosedRange<Double>
     }
 
-    private var edit: Edit {
-        Edit(rangeStart: rangeStart, rangeEnd: rangeEnd, focusX: focusX, focusY: focusY, area: area, startIsAuto: startIsAuto)
-    }
+    private var edit: Edit { Edit(clip: clip, focusX: focusX, focusY: focusY, area: area, trim: trim) }
 
     private func registerUndo(_ name: String, _ undo: @escaping (Project) -> Void) {
         guard !suppressReplan, let undoManager else { return }
@@ -522,8 +609,10 @@ final class Project {
 
     private func apply(_ e: Edit, name: String) {
         let current = edit
-        startIsAuto = e.startIsAuto
-        rangeStart = e.rangeStart; rangeEnd = e.rangeEnd; focusX = e.focusX; focusY = e.focusY; area = e.area
+        clipFromTrim = true             // undoing or redoing is not picking an animation
+        trim = e.trim; clip = e.clip; focusX = e.focusX; focusY = e.focusY; area = e.area
+        clipFromTrim = false
+        trimBase = nil
         registerUndo(name) { $0.apply(current, name: name) }
     }
 
@@ -548,10 +637,11 @@ final class Project {
         return AutoChoices.squeezeDistortion(sourceSize: size, aspect: aspect)
     }
 
-    /// Fit the picture the way that looks right: squeeze only when it barely distorts.
-    private func chooseFit() {
+    /// Fit the picture the way that looks right: squeeze only when it barely distorts. `prefer` decides instead (a
+    /// music cover starts in `.blurFill`).
+    private func chooseFit(prefer: Fit? = nil) {
         guard let size = areaSize else { return }
-        mode = AutoChoices.fit(sourceSize: size, aspect: aspect)
+        fit = prefer ?? (AutoChoices.fit(sourceSize: size, aspect: aspect) == .crop ? .crop : .squeeze)
     }
 
     var aspect: Double {
@@ -579,11 +669,12 @@ final class Project {
         openTask?.cancel()
         proxyTask?.cancel()
         planTask?.cancel()
+        cancelSearch()
         copyGate.isHeld = false             // the old video's copy, if still being made, sees its cancellation
         copyGate = DecodeGate()
-        copyComing = false
         endImportActivity()
         importActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Opening a video")
+        previewTime = nil
         endScrub(keepPicture: false)
         scrubSeeking = false                // a seek on the old player may never call back
         // a drag cut off without its end (gesture cancelled) must not hold back this video's plans
@@ -596,7 +687,7 @@ final class Project {
             do {
                 let src = try await FrameSource(url: url)
                 try AutoChoices.checkDuration(src)
-                let end = await AutoChoices.coverBeforeFadeOut(src)
+                let opening = await MusicCover.opening(src)
                 // everything from here to `replan` happens at once, with no await in between
                 guard !Task.isCancelled else { return }
                 source = src
@@ -608,31 +699,34 @@ final class Project {
                 sourceURL = url
                 NSDocumentController.shared.noteNewRecentDocumentURL(url)      // File › Open Recent, Dock menu
                 duration = src.duration
+                trim = 0...src.duration
+                keptStrip = nil
                 suppressReplan = true
-                rangeEnd = end
-                // until the smoothest start is found (the first plan sets it)
-                rangeStart = max(0, end - 1)
-                startIsAuto = true
-                smoothStart = nil
-                feelBands = nil
+                trimBase = nil
+                animationPicked = false
+                clip = opening.clip
+                isMusicCover = opening.isMusicCover
+                // nothing of the last video's plans or searches may answer for this one
+                searched = [:]
+                searchFailed = nil
+                planCache = []
+                shownPlan = nil
                 answeredCover = nil
-                smoothKey = nil
                 focusX = 0.5; focusY = 0.5
                 area = Reframe.wholePicture
-                chooseFit()
+                chooseFit(prefer: isMusicCover ? .blurFill : nil)
                 suppressReplan = false
                 undoManager?.removeAllActions()
                 installPlayer(url)          // the original until the editing copy is ready (`makeProxy`)
-                seek(to: rangeStart)
-                viewMode = .lockScreen
+                seek(to: clip.lo)
+                viewMode = .source          // the video first: trim it, then see the wallpaper (user 12-02: 「默认进视频裁剪而不是锁屏」)
                 phase = .ready
                 // the copy from the start, paused whenever the person waits for a picture or drags (`copyGate`): 11-18
-                // it waited for the analysis, which starts over with every cover moved, and never came (11-19 「特别卡」)
-                copyComing = true
+                // it waited for the analysis, which started over with every cover moved, and never came (11-19 「特别卡」)
                 let gate = copyGate
                 proxyTask = Task { [weak self] in
                     await self?.makeProxy(for: src, gate: gate)
-                    if self?.source === src { self?.copyComing = false; self?.endImportActivity() }
+                    if self?.source === src { self?.endImportActivity() }
                 }
                 replan(immediately: true)
                 filmstrip = []
@@ -646,6 +740,8 @@ final class Project {
                 endImportActivity()
                 awaitingPreview = false
                 phase = .failed(Self.describe(error, fallback: "无法打开这个视频。文件可能已损坏，或者格式不受支持。"))
+                // the video still shown gets its plan back: opening had cancelled it, and an export would wait for it for ever
+                if source != nil { replan(immediately: true) }
             }
         }
     }
@@ -653,7 +749,7 @@ final class Project {
     /// Large or slow-to-decode videos get a small editing copy (`ProxyMaker`), made once and kept in Caches keyed by the
     /// file's path, size and date. Made while the person already edits on the original, pausing at `gate` (#0033: the
     /// decoder does one stream at full speed, two at once each at half); dragging and playback move to it when it is
-    /// ready, and the start search reads its farthest tier from it.
+    /// ready, and 「找最顺的起点」 reads its 8–20 s starts from it.
     private func makeProxy(for src: FrameSource, gate: DecodeGate) async {
         guard await ProxyMaker.isWorthIt(src) else { return }
         guard source === src else { return }
@@ -682,8 +778,7 @@ final class Project {
             }
             let proxy = try await FrameSource(url: copy)
             guard source === src else { return }
-            src.proxy = proxy                   // the start search can use it at once
-            copyComing = false
+            src.proxy = proxy                   // a search started from now on can use it
             // the players swap while nothing moves: not mid-playback or mid-drag
             while source === src, isPlaying || isScrubbing {
                 try await Task.sleep(for: .milliseconds(300))
@@ -751,8 +846,8 @@ final class Project {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.playhead = t.seconds
-                // like trimming in Photos / QuickTime: playback stays inside the chosen range
-                if self.isPlaying, t.seconds >= self.rangeEnd - 0.001 { self.pause() }
+                // like trimming in Photos / QuickTime: playback stays inside the kept part
+                if self.isPlaying, t.seconds >= self.trim.upperBound - 0.001 { self.pause() }
             }
         }
         player = p
@@ -789,7 +884,7 @@ final class Project {
 
     func play() {
         guard let player else { return }
-        if playhead < rangeStart || playhead >= rangeEnd - 0.05 { seek(to: rangeStart) }
+        if playhead < trim.lowerBound || playhead >= trim.upperBound - 0.05 { seek(to: trim.lowerBound) }
         viewMode = .source
         exactTask?.cancel()
         exactShown = false
@@ -812,31 +907,104 @@ final class Project {
         seek(to: playhead + Double(n) / max(1, fps), keepExact: true)
     }
 
-    /// Shortest stretch: ten source frames (one per step).
-    var minSpan: Double { 10 / max(1, source?.frameRate ?? 30) }
+    /// Moves the cover; the stretch goes with it, its length unchanged (`keeping` the length a drag began with).
+    func moveCover(to t: Double, keeping span: Double? = nil) { clip.moveCover(to: t, keeping: span, limits: limits) }
 
-    func setStartToPlayhead() {
-        beginEdit(); startIsAuto = false; rangeStart = max(0, min(playhead, rangeEnd - minSpan)); endEdit("设定起点")
+    /// Moves the start; the cover stays.
+    func moveStart(to t: Double) { clip.moveStart(to: t, limits: limits) }
+
+    /// Changes the kept part and brings the stretch into it (`ClipRange.fit`); inside `beginEdit` / `endEdit`.
+    func changeTrim(_ change: (inout ClipRange.Limits) -> Void) {
+        var changed = limits
+        change(&changed)
+        guard changed.bounds != trim else { return }
+        if trimBase == nil { trimBase = clip }
+        trim = changed.bounds
+        clipFromTrim = true
+        clip = (trimBase ?? clip).fitted(into: changed)
+        clipFromTrim = false
     }
 
-    func setEndToPlayhead() { beginEdit(); moveCover(to: playhead); endEdit("设定封面") }
-
-    /// Moves the cover. `keeping` a span (dragging the cover, 11-18: 「拖动封面应该是固定时长整块移动吧」) moves the start
-    /// along with it, set by hand or not; otherwise (the O key, VoiceOver) a start set by hand stays, like an out point.
-    /// An automatic start always moves along until the new plan finds it.
-    func moveCover(to t: Double, keeping span: Double? = nil) {
-        let follows = startIsAuto || span != nil
-        let cover = min(duration, max(t, follows ? minSpan : rangeStart + minSpan))
-        if follows { rangeStart = max(0, cover - max(minSpan, span ?? self.span)) }
-        rangeEnd = cover
+    /// The edges of the stretch a trim handle sticks to (`TrimSnap.edges`; nil while the stretch is not marked in 视频,
+    /// `animationPicked`).
+    var snapEdges: (lo: Double, hi: Double)? {
+        guard animationPicked else { return nil }
+        return TrimSnap.edges(picked: trimBase ?? clip, shown: clip)
     }
 
-    /// Back to the farthest still smooth start, and let it follow the cover again.
-    func useSmoothestStart() {
+    /// Forward or reverse over the same stretch: the cover moves to its other end.
+    func setDirection(_ direction: PlayDirection) {
+        guard direction != clip.direction else { return }
         beginEdit()
-        startIsAuto = true
-        if let smoothStart { rangeStart = smoothStart } else { replan(immediately: true) }
-        endEdit("回到最顺的起点")
+        clip.direction = direction
+        endEdit(direction == .reverse ? "改成倒放" : "改成正放")
+    }
+
+    private func clipChanged(from old: ClipRange) {
+        if !clipFromTrim {
+            trimBase = nil
+            if !suppressReplan { animationPicked = true }
+        }
+        // a search answers for one cover and direction, and must not move a start the person has moved meanwhile
+        if let searching, searching != searchKey || clip.start != old.start { cancelSearch() }
+        if clip.cover != old.cover || clip.direction != old.direction { searchFailed = nil }
+        replan()
+        // the other end's picture on the lock screen at once: the first frame of the plan still shown, when that plan is
+        // this very stretch played the other way (not an older stretch still waiting to be replaced, nor a new video's)
+        if clip.direction != old.direction, !suppressReplan, !isScrubbing, !planIsCurrent, let shown = shownPlan,
+           shown.direction != clip.direction, shown.start == frameNumber(clip.cover), shown.cover == frameNumber(clip.start),
+           let first = frames.first {
+            scrubFrame = first
+        }
+    }
+
+    /// The button: from this cover, in this direction, out to `SegmentPlanner.startReach`: the farthest still smooth start
+    /// and how the starts on the way feel. Nothing searches by itself (user 12-01 「改成按钮」: the search had every
+    /// imported video and moved cover waiting, up to 46 s on a long 4K 240 fps aerial).
+    func findSmoothestStart() {
+        guard let source, !isExporting, searching == nil, let key = searchKey else { return }
+        if let found = searched[key] { goTo(found); return }
+        searchFailed = nil
+        searching = key
+        let began = clip, crop = cropFraction, kept = trim
+        let cover = min(clip.cover, source.duration), direction = clip.direction
+        searchTask = Task { [weak self] in
+            do {
+                var sweep = SegmentPlanner.StartSweep(source: source, cover: cover, crop: crop, direction: direction, within: kept)
+                while !sweep.reached(SegmentPlanner.startReach) {
+                    while self?.isExporting == true { try await Task.sleep(for: .milliseconds(250)) }   // it decodes first
+                    try await sweep.measureNextTier(source: source, copy: source.proxy)
+                    try Task.checkCancellation()
+                }
+                let start = try await SegmentPlanner.smoothestStart(source: source, sweep: sweep)
+                try Task.checkCancellation()
+                guard let self, self.searching == key else { return }
+                // as the stretch can hold it: at the end of a video its shortest length is a frame more than the
+                // planner's, and an answer the start cannot reach would leave the button asking to go there for ever
+                var held = began
+                held.moveStart(to: start, limits: self.limits)
+                let found = SmoothResult(start: held.start, bands: SegmentPlanner.feelBands(sweep))
+                self.searched[key] = found
+                self.searching = nil
+                if self.clip == began { self.goTo(found) }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.searching == key else { return }
+                self.searching = nil
+                self.searchFailed = Self.describe(error, fallback: "没有找到最顺的起点。")
+            }
+        }
+    }
+
+    func cancelSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        searching = nil
+    }
+
+    private func goTo(_ found: SmoothResult) {
+        beginEdit(); moveStart(to: found.start); endEdit("找最顺的起点")
     }
 
     var exportStep: String? { if case .exporting(let step) = phase { step } else { nil } }
@@ -851,6 +1019,8 @@ final class Project {
     // MARK: planning
 
     func replan(immediately: Bool = false) {
+        endPreview()                    // its still was drawn for the framing and stretch as they were
+        if let searching, searching != searchKey { cancelSearch() }      // another framing: its answer is not for this one
         guard source != nil, !suppressReplan else { return }
         if isExporting { needsReplan = true; return }
         if editStart != nil {
@@ -861,6 +1031,14 @@ final class Project {
         }
         notice = nil
         planTask?.cancel()
+        // picked before (the other direction, an undo, a start come back to): up at once
+        if let known = planCache.last(where: { $0.key == planKey }) {
+            planTask = nil
+            planFailed = nil
+            put(known)
+            awaitingPreview = false
+            return
+        }
         planTask = Task { [weak self] in
             if !immediately { try? await Task.sleep(nanoseconds: 350_000_000) }
             guard !Task.isCancelled else { return }
@@ -868,55 +1046,46 @@ final class Project {
         }
     }
 
-    /// What the start search has measured for `smoothKey` so far, nearest the cover first.
-    private var sweep: SegmentPlanner.StartSweep?
-    /// The farthest smooth start measured when `smoothStart` was worked out: worked out again only when it moves.
-    private var smoothFrom: Double?
-    /// What a plan's pictures and checks depend on.
+    /// What a plan's pictures and checks depend on, the stretch counted in source frames as the planner counts it.
     private struct PlanKey: Equatable {
-        var start, cover: Double
+        var start, cover: Int
+        var direction: PlayDirection
         var crop, area: CGRect
         var aspect, focusX, focusY: Double
-        var mode: ReframeMode
+        var fit: Fit
     }
     private var planKey: PlanKey {
-        PlanKey(start: rangeStart, cover: rangeEnd, crop: cropFraction, area: area, aspect: aspect, focusX: focusX, focusY: focusY,
-                mode: mode)
+        PlanKey(start: frameNumber(clip.start), cover: frameNumber(clip.cover), direction: clip.direction, crop: cropFraction,
+                area: area, aspect: aspect, focusX: focusX, focusY: focusY, fit: fit)
     }
+    /// A plan with its pictures, as it was put up.
+    private struct Planned {
+        var key: PlanKey
+        var plan: SegmentPlanner.Plan
+        var images: [CGImage]
+    }
+    /// The last few plans of this video, oldest first: 11 pictures each, a few tens of megabytes at the most.
+    private var planCache: [Planned] = []
+    private static let plansKept = 8
     /// The choices the pictures and checks shown were planned for.
     private var shownPlan: PlanKey?
-    /// The pictures and checks shown are for the current choices: the export waits for this, not for the start search,
-    /// which may go on further back for a while (waiting for the editing copy); the preview rests on the cover until then.
+    /// The pictures and checks shown are for the current choices: the export waits for this.
     var planIsCurrent: Bool { shownPlan != nil && shownPlan == planKey }
-    /// The start search has measured back to 0:00 for this cover and worked the smoothest start out from all of it:
-    /// `smoothStart` and `feelBands` are final.
-    private(set) var searchIsComplete = false
-    /// The picture is up with an automatic start found from the nearest 2 s; the search is still measuring the start
-    /// row's 20 s, after which the start may move once, together with the colour bar appearing. The trim bar says so.
-    private(set) var startIsSettling = false {
-        didSet { if startIsSettling, !startIsAuto { startIsSettling = false } }
-    }
 
     /// While the start handle is dragged on the editing copy, the plan for where it rests (200 ms still), so the frame
     /// marks and the preview are right on release, or right after (11-20, the user: 「拖动选起点之后，10帧在时间轴上的标记
     /// 没有实时跟随时间轴，过了一会锁屏又播放了一遍才好」; a new start took 2.5–4 s to plan on 香港天际线). Not on the 4K
     /// original: the drag's own seeks need the decoder there (11-18 「很卡」).
     private func planWhileStartRests() {
-        guard let source, exactPlayer != nil, let sweep, !answersAreStale,
-              smoothKey == SmoothKey(cover: min(rangeEnd, source.duration), crop: cropFraction) else { return }
-        let cover = sweep.cover, crop = sweep.crop
+        guard let source, exactPlayer != nil, !answersAreStale else { return }
         planTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(200))
             guard let self, !Task.isCancelled else { return }
-            try? await self.showPlan(source: source, cover: cover, crop: crop)
+            try? await self.showPlan(source: source)
         }
     }
 
-    /// A new cover (or crop) is measured from the cover back, one tier at a time. The picture comes after the nearest 2 s;
-    /// the start row's 20 s next, then the colour bar appears whole and the automatic start moves there if it has to, once,
-    /// with 「正在找最顺的起点…」 shown until then (`startIsSettling`). 11-19 the start and the bar followed tier by tier,
-    /// which read as the range and the bar changing by themselves (11-20); all at once after the 20 s took 14 s a cover on
-    /// 香港天际线, and the user chose this. Beyond the row, from the editing copy, for when the person widens it.
+    /// Picks the frames for the current choices and puts them up. Nothing else is analysed here.
     private func runPlan() async {
         guard let source else { return }
         if isExporting { needsReplan = true; return }
@@ -927,137 +1096,71 @@ final class Project {
         planFailed = nil
         planGeneration += 1
         let generation = planGeneration
-        searchingNear = true
-        defer { if planGeneration == generation { searchingNear = false } }        // not a newer run's
+        let chosenCover = clip.cover
+        if !planIsCurrent { awaitingPreview = true }
         do {
-            let cover = min(rangeEnd, source.duration), crop = cropFraction
-            let chosenCover = rangeEnd
-            let key = SmoothKey(cover: cover, crop: crop)
-            if smoothKey != key || sweep == nil {
-                // the old cover's answers would sit in the wrong place on the colour bar meanwhile
-                smoothStart = nil
-                smoothFrom = nil
-                feelBands = nil
-                answeredCover = nil
-                sweep = SegmentPlanner.StartSweep(source: source, cover: cover, crop: crop)
-                smoothKey = key
-                searchIsComplete = false
-                startIsSettling = startIsAuto           // the hint from the moment the cover is let go
-                awaitingPreview = true
-            }
-            guard var sweep else { return }
-            var needsPlan = !planIsCurrent      // planned while the start rested (`planWhileStartRests`)
-            // the start row's whole window (`SegmentPlanner.startReach` back): the automatic start, the picture and the
-            // colour bar come together and stay put (11-20, the user: 「范围在很多情况下会自己变」「颜色条的出现时机也让
-            // 人很奇怪，不知道什么时候会出来，出来的还是部分的」)
-            let window = min(cover, SegmentPlanner.startReach)
-            while true {
-                // an automatic start goes to the smoothest one; a start set by hand gets its picture first, this after.
-                // The first picture of a cover comes from the nearest tier (11-20, the user chose 「先出画面」: 4–6 s on
-                // 香港天际线 instead of 14); the rest of the window may then move the start once, announced meanwhile
-                if startIsAuto || !needsPlan {
-                    let firstLook = awaitingPreview && startIsAuto
-                    while firstLook ? (sweep.points.isEmpty && !sweep.isComplete) : !sweep.reached(window) {
-                        while isExporting { try await Task.sleep(for: .milliseconds(250)) }    // the export decodes first
-                        try await sweep.measureNextTier(source: source, copy: source.proxy)
-                        try Task.checkCancellation()
-                        self.sweep = sweep
-                    }
-                    let reach = sweep.points.prefix {
-                        $0.maxStep <= SegmentPlanner.smoothStep && cover - $0.start <= SegmentPlanner.startReach + 1e-6
-                    }.last?.start
-                    if firstLook, !sweep.reached(window) {
-                        // the first picture: the farthest smooth start of the nearest tier as it is, without the checks
-                        // on the real frames (2.5–4 s more on 香港天际线); those come with the rest of the window
-                        startIsSettling = true
-                        smoothStart = cover > minSpan ? max(0, reach ?? cover - minSpan) : 0
-                        smoothFrom = nil
-                    } else if smoothStart == nil || reach != smoothFrom {
-                        let found = try await SegmentPlanner.smoothestStart(source: source, sweep: sweep)
-                        try Task.checkCancellation()
-                        smoothStart = found
-                        smoothFrom = reach
-                    }
-                    if startIsAuto, let smoothStart, rangeStart != smoothStart {
-                        suppressReplan = true           // this is the plan for it
-                        rangeStart = smoothStart
-                        suppressReplan = false
-                        needsPlan = true
-                    }
-                }
-                if needsPlan {
-                    try await showPlan(source: source, cover: cover, crop: crop,
-                                       bands: sweep.reached(window) ? SegmentPlanner.feelBands(sweep) : nil)
-                    needsPlan = false
-                    answeredCover = chosenCover
-                    awaitingPreview = false
-                    if phase == .planning { phase = .ready }
-                    // a start set by hand: the window and the smoothest start next, also when a run cut short (a drag)
-                    // left the search measured but that answer not worked out (11-20: 1.97 s where it was 6.45 s)
-                    continue
-                }
-                // the bar only whole: once the window is measured
-                feelBands = sweep.reached(window) ? SegmentPlanner.feelBands(sweep) : nil
-                if !sweep.reached(window) { continue }
-                startIsSettling = false
-                if sweep.isComplete { searchIsComplete = true; break }
-                // past the window: shown only when the person widens the start row, so from the editing copy (seconds
-                // instead of a minute on a long 4K video), once it is there
-                searchingNear = false
-                while copyComing, source.proxy == nil { try await Task.sleep(for: .milliseconds(250)) }
-                while isExporting { try await Task.sleep(for: .milliseconds(250)) }
-                do {
-                    try await sweep.measureNextTier(source: source, copy: source.proxy)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    break       // only the bar past the start row is missing: nothing to report (review 11-20)
-                }
-                try Task.checkCancellation()
-                self.sweep = sweep
-            }
+            if !planIsCurrent { try await showPlan(source: source) }
+            guard planGeneration == generation else { return }
+            answeredCover = chosenCover
+            awaitingPreview = false
+            if phase == .planning { phase = .ready }
         } catch is CancellationError {
             return
         } catch {
             // keep whatever was shown before; the sidebar offers to try again
             scrubFrame = nil
-            answeredCover = rangeEnd            // nothing more is coming for this cover: stop waiting for it
+            answeredCover = chosenCover            // nothing more is coming for this cover: stop waiting for it
             awaitingPreview = false
-            startIsSettling = false
             planFailed = Self.describe(error, fallback: "无法分析这一段视频。")
             phase = .ready
         }
     }
 
-    /// Plans `rangeStart ... cover` and puts its pictures and checks up, with `bands` for the colour bar at the same
-    /// moment when given.
-    private func showPlan(source: FrameSource, cover: Double, crop: CGRect, bands: [SegmentPlanner.FeelBand]? = nil) async throws {
+    /// Plans the current stretch and puts its pictures and checks up.
+    private func showPlan(source: FrameSource) async throws {
         let key = planKey
-        let planned = try await SegmentPlanner.plan(source: source, start: rangeStart, cover: cover, crop: crop)
+        if let known = planCache.last(where: { $0.key == key }) { put(known); return }
+        let start = min(clip.start, source.duration), cover = min(clip.cover, source.duration)
+        let planned = try await SegmentPlanner.plan(source: source, start: start, cover: cover, crop: key.crop,
+                                                    direction: key.direction)
         try Task.checkCancellation()
         // at the width the plan measured them: already decoded (11-19: decoding them again at 480 took a second or two
         // of a 4K 240 fps aerial's first picture)
-        let decoded = try await source.frames(at: planned.times, width: WindowPlanner.measuredWidth(crop: crop))
+        let decoded = try await source.frames(at: planned.times, width: WindowPlanner.measuredWidth(crop: key.crop))
         try Task.checkCancellation()
-        let plan = Reframe.plan(sourceSize: CGSize(width: decoded[0].width, height: decoded[0].height), aspect: aspect, mode: mode,
-                                focus: CGPoint(x: focusX, y: focusY), area: area)
+        let reframe = Reframe.plan(sourceSize: CGSize(width: decoded[0].width, height: decoded[0].height), aspect: key.aspect,
+                                   mode: key.fit == .crop ? .crop : .squeeze, focus: CGPoint(x: key.focusX, y: key.focusY), area: key.area)
+        // 模糊补边: the canvas the export makes, smaller (its kept part in source pixels sets the canvas, like the export's)
+        let fill = key.fit == .blurFill ? (preview: fillPreview, picture: Reframe.areaRect(key.area, in: source.size).size) : nil
         // resizing and the checks are pixel loops: off the main thread, so dragging stays smooth
         let images = try await Task.detached(priority: .userInitiated) {
-            try PreviewImages.wallpaper(decoded, plan: plan, blend: planned.blend)
+            try PreviewImages.wallpaper(decoded, plan: reframe, blend: planned.blend,
+                                        fill: fill.map { try $0.preview.renderer(aspect: key.aspect, picture: $0.picture) })
         }.value
         try Task.checkCancellation()
-        times = planned.times
-        blend = planned.blend
-        feel = planned.feel
-        frames = images
+        let made = Planned(key: key, plan: planned, images: images)
+        planCache.removeAll { $0.key == key }
+        planCache.append(made)
+        if planCache.count > Self.plansKept { planCache.removeFirst() }
+        put(made)
+    }
+
+    private func put(_ planned: Planned) {
+        times = planned.plan.times
+        blend = planned.plan.blend
+        feel = planned.plan.feel
+        frames = planned.images
+        report = planned.plan.report
+        shownDirection = planned.key.direction
         // the plan's own cover from now on; not under a start drag held still (`planWhileStartRests`), whose picture is
         // what the person is looking at (review 11-20)
         if !isScrubbing { scrubFrame = nil }
-        report = planned.report
-        if let bands { feelBands = bands }
-        shownPlan = key
-        // also when this run is a plan made while the start rested: a run cut short may have left 分析中 up (review)
-        if phase == .planning, planIsCurrent { phase = .ready }
+        shownPlan = planned.key
+        // also when this is a plan made while the start rested: a run cut short may have left 分析中 up (review)
+        if planIsCurrent {
+            answeredCover = clip.cover
+            if phase == .planning { phase = .ready }
+        }
     }
 
     // MARK: export
@@ -1065,15 +1168,14 @@ final class Project {
     /// Waits for a plan that is still running (the save panel can close while one does), then exports what it planned.
     func export(to packageURL: URL) {
         guard source != nil, !isExporting, blockedReason == nil else { return }
+        // what is on screen now is what gets exported: a search still running would move the start under it, or after it
+        cancelSearch()
         let name = packageURL.deletingPathExtension().lastPathComponent
         let directory = packageURL.deletingLastPathComponent()
         let requested = sourceURL
         Task { [weak self] in
-            // the pictures for the current choices (a newer plan may start while waiting), with the automatic start
-            // settled (review 11-20: an export during 「正在找最顺的起点…」 saved the provisional one); not the search
-            // past the start row
-            while let self, !self.planIsCurrent || self.startIsSettling, self.planFailed == nil, self.planTask != nil,
-                  self.sourceURL == requested {
+            // the pictures for the current choices (a newer plan may start while waiting)
+            while let self, !self.planIsCurrent, self.planFailed == nil, self.planTask != nil, self.sourceURL == requested {
                 try? await Task.sleep(for: .milliseconds(100))
             }
             guard let self else { return }
@@ -1089,6 +1191,7 @@ final class Project {
             recipe.mode = self.mode
             recipe.focus = CGPoint(x: self.focusX, y: self.focusY)
             recipe.area = self.area
+            recipe.fitFill = self.fit == .blurFill ? self.fillPreview.fill : nil
             recipe.coverBlend = self.blend
             do {
                 let result = try await WallpaperBuilder.build(source: source, recipe: recipe, name: name, outputDirectory: directory) { [weak self] step in

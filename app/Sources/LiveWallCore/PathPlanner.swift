@@ -23,7 +23,8 @@ public enum PathPlanner {
     public static let lastStepTarget = WindowAnalysis.lastStepComfortable * 0.9
 
     /// - Parameters:
-    ///   - samples: thumbnails of the source between start and end, in order, with their times (use a few per second).
+    ///   - samples: thumbnails of the source between start and end, in PLAYBACK order (forward: time order; a reverse
+    ///     window passes them latest first, see `PlayDirection`), with their times (use a few per second).
     ///   - endTime: time of the cover frame; default = the last sample. Pass the range's end so a sampling grid that stops
     ///     a few ms short does not move the cover off the true last frame.
     ///   - profile: weights of the 10 steps, first to last (decreasing).
@@ -87,8 +88,10 @@ public enum PathPlanner {
 
     /// 11 times spread evenly over the range, the last on `end` (the cover): the whole chosen range plays, at whatever
     /// speed that takes. For content that changes a lot the last step is then large; TailBlend makes it small (#0017).
-    public static func even(start: Double, end: Double, steps: Int = defaultProfile.count) throws -> [Double] {
-        guard end > start else { throw EngineError.invalid("the selected range is empty") }
+    /// Reverse (`direction`): `start` is after the cover `end`, the times descend.
+    public static func even(start: Double, end: Double, steps: Int = defaultProfile.count,
+                            direction: PlayDirection = .forward) throws -> [Double] {
+        guard direction == .forward ? end > start : start > end else { throw EngineError.invalid("the selected range is empty") }
         return (0...steps).map { $0 == steps ? end : start + (end - start) * Double($0) / Double(steps) }
     }
 

@@ -78,6 +78,17 @@ public struct RGB16Image {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
             throw EngineError.io("cannot read image \(url.path)")
         }
+        try self.init(cgImage: cg, assumedColorSpace: assumedColorSpace)
+    }
+
+    /// A picture already in memory, its numbers as they are (no colour management, whatever space it is tagged with;
+    /// sRGB is assumed for one that is not RGB).
+    public init(cgImage cg: CGImage) throws {
+        let space = cg.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        try self.init(cgImage: cg, assumedColorSpace: space)
+    }
+
+    init(cgImage cg: CGImage, assumedColorSpace: CGColorSpace) throws {
         let w = cg.width, h = cg.height
         var px = [UInt16](repeating: 0xFFFF, count: w * h * 4)
         let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)

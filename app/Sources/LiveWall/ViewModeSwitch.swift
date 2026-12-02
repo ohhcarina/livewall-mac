@@ -1,9 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// 锁屏 / 视频, over the canvas. On macOS 27 this is AppKit's segmented control with the `tabs` role: the system's
-/// switch whose selection slides and stretches across (Xcode's navigator/inspector switch). SwiftUI's segmented
-/// `Picker` has no such role and its selection jumps. Older systems get the plain segmented `Picker`.
+/// 视频 / 壁纸, over the canvas, in the order people work (user 12-01: 「视频tab放第一个，锁屏放第二个」; 12-02: 「保留之前的视频
+/// 吧，另一个改成壁纸」). The first is where the video is trimmed and framed, the second the wallpaper as the lock screen
+/// shows it. On macOS 27
+/// this is AppKit's segmented control with the `tabs` role: the system's switch whose selection slides and stretches
+/// across (Xcode's navigator/inspector switch). SwiftUI's segmented `Picker` has no such role and its selection jumps.
+/// Older systems get the plain segmented `Picker`.
 struct ViewModeSwitch: View {
     @Binding var selection: Project.ViewMode
 
@@ -13,8 +16,8 @@ struct ViewModeSwitch: View {
             TabsSegmentedControl(selection: $selection).controlSize(.extraLarge).fixedSize()
         } else {
             Picker("显示", selection: $selection) {
-                Text("锁屏").tag(Project.ViewMode.lockScreen)
                 Text("视频").tag(Project.ViewMode.source)
+                Text("壁纸").tag(Project.ViewMode.lockScreen)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -28,10 +31,10 @@ struct ViewModeSwitch: View {
 private struct TabsSegmentedControl: NSViewRepresentable {
     @Binding var selection: Project.ViewMode
 
-    private static let modes: [Project.ViewMode] = [.lockScreen, .source]
+    private static let modes: [Project.ViewMode] = [.source, .lockScreen]
 
     func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl(labels: ["锁屏", "视频"], trackingMode: .selectOne,
+        let control = NSSegmentedControl(labels: ["视频", "壁纸"], trackingMode: .selectOne,
                                          target: context.coordinator, action: #selector(Coordinator.changed(_:)))
         control.role = .tabs
         control.controlSize = .extraLarge

@@ -20,16 +20,21 @@ public enum WindowPlanner {
     ///     `Reframe.plan`). Everything is measured on it: motion inside a crop scores higher than on the whole frame
     ///     (a 16:9 clip on an iPhone keeps about a quarter of the picture; whole-frame plans came out at a last step of 8.8).
     ///   - maxSamples: upper bound on the frames looked at (long ranges are sampled more sparsely).
-    /// - Returns: 11 source times.
+    ///   - direction: reverse = `start` lies AFTER the cover `end` and the frames play from there back to it; the
+    ///     samples are then taken in playback order (latest first), so the planning below is the same walk.
+    /// - Returns: 11 source times in playback order (reverse: descending), the last the cover.
     public static func plan(source: FrameSource, start: Double, end: Double, crop: CGRect = fullFrame,
-                            maxSamples: Int = 400) async throws -> [Double] {
-        let span = max(0.1, end - start)
+                            maxSamples: Int = 400, direction: PlayDirection = .forward) async throws -> [Double] {
+        let forward = direction == .forward
+        let span = max(0.1, forward ? end - start : start - end)
         // one sample per source frame where affordable: a pick is then a real frame, and the smallest possible step is
         // one frame of motion
         let fps = min(source.frameRate, max(4, Double(maxSamples) / span))
-        let samples = try await source.thumbnails(from: start, to: end, fps: fps, width: decodeWidth(192, crop: crop)) {
+        var samples = try await source.thumbnails(from: forward ? start : end, to: forward ? end : start, fps: fps,
+                                                  width: decodeWidth(192, crop: crop)) {
             try cropped($0, to: crop, width: 192)
         }
+        if !forward { samples.reverse() }
         try Task.checkCancellation()
 
         // The search ranks candidate windows with a cheap estimate on the samples; the real measure (decoded frames,
@@ -48,9 +53,10 @@ public enum WindowPlanner {
             var best = (times: chosen.times, from: chosen.from, value: real)
             var times = chosen.times
             var lastCount = samples.count + 1
-            while best.value > reversalTarget, let first = times.first, end - first > shortestSpan {
-                let s = end - max(shortestSpan, (end - first) * 0.8)
-                let from = samples.filter { $0.time >= s - 1e-6 }
+            while best.value > reversalTarget, let first = times.first, abs(end - first) > shortestSpan {
+                let keep = max(shortestSpan, abs(end - first) * 0.8)
+                let s = end - keep
+                let from = forward ? samples.filter { $0.time >= s - 1e-6 } : samples.filter { $0.time <= end + keep + 1e-6 }
                 // stop when a round drops no sample: at the shortest span `s` stops moving, and a sample a few ulp
                 // below it kept `end - first` just over the limit forever (25/30/50/60 fps clips)
                 guard from.count > PathPlanner.defaultProfile.count, from.count < lastCount else { break }

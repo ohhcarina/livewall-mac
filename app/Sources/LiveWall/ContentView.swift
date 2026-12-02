@@ -8,7 +8,7 @@ struct ContentView: View {
     @State private var project = Project()
     @State private var dropTargeted = false
     @State private var confirmJumpyExport = false
-    @State private var finished: FinishedExport?
+    @State private var exportRun: ExportRun?
     @Environment(\.undoManager) private var undoManager
 
     var body: some View {
@@ -48,8 +48,19 @@ struct ContentView: View {
             if !project.isExporting { pickVideo(project) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .exportWallpaper)) { _ in requestExport() }
-        .onChange(of: project.exportCount) { _, _ in
-            if let result = project.lastExport { finished = FinishedExport(result: result) }
+        // The export sheet follows the project, not only the button, so an export started any other way (the
+        // snapshot hook's) gets it too: up when an export starts, gone when it fails or another video replaces it.
+        .onChange(of: project.isExporting) { _, exporting in
+            if exporting, exportRun == nil { exportRun = ExportRun(baseline: project.exportCount) }
+        }
+        .onChange(of: project.phase) { _, phase in
+            if case .loading = phase { confirmJumpyExport = false }      // the question was about the video being replaced
+            guard let run = exportRun else { return }
+            switch phase {
+            case .failed where project.exportCount == run.baseline: exportRun = nil     // the alert below says why
+            case .loading: exportRun = nil                                               // `lastExport` is gone with the old video
+            default: break
+            }
         }
         .dropDestination(for: URL.self, action: { urls, _ in
             guard let url = urls.first(where: isMovie) else { return false }
@@ -65,7 +76,7 @@ struct ContentView: View {
         } message: {
             Text(project.verdict?.advice ?? "")
         }
-        .sheet(item: $finished) { done in ExportDoneSheet(project: project, result: done.result) }
+        .sheet(item: $exportRun) { run in ExportSheet(project: project, baseline: run.baseline) }
         .alert("无法完成操作", isPresented: Binding(get: { if case .failed = project.phase { true } else { false } },
                                              set: { if !$0 { project.phase = project.source == nil ? .empty : .ready } })) {
             Button("好") {}
@@ -80,14 +91,22 @@ struct ContentView: View {
     }
 
     private func requestExport() {
-        guard project.canExport else { return }
+        guard project.canExport, exportRun == nil else { return }
+        project.cancelSearch()              // also while 仍然导出 is asked: what it asks about is what gets exported
         if project.verdict?.level == .bad { confirmJumpyExport = true } else { startExport() }
     }
 
-    /// Renders first, into a temporary folder; where the wallpaper goes is chosen on the finished sheet.
+    /// Renders first, into a temporary folder; where the wallpaper goes is chosen on the same sheet once it is done.
+    /// The sheet goes up at once, before the project reaches `.exporting` (it may still wait for the plan).
     private func startExport() {
+        // asked again: 仍然导出 can be answered after another video started loading, and a sheet put up then never ends
+        guard project.source != nil, project.blockedReason == nil else { return }
+        if case .loading = project.phase { return }
         project.pause()
+        let baseline = project.exportCount
         project.exportToTemporaryFolder()
+        if case .failed = project.phase { return }              // no folder to render into: only the alert
+        exportRun = ExportRun(baseline: baseline)
     }
 
     // the same toolbar with or without a video, so the window chrome does not jump when one is opened
@@ -107,20 +126,13 @@ struct ContentView: View {
             .help("用另一段视频新建（⌘N）")
     }
 
+    /// Progress is on the export sheet; while one runs this is just the disabled button.
     private var exportButton: some View {
         Button { requestExport() } label: {
-            if let step = project.exportStep {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(step)
-                }
-            } else {
-                Label("导出壁纸", systemImage: "square.and.arrow.up").labelStyle(.titleAndIcon)
-            }
+            Label("导出壁纸", systemImage: "square.and.arrow.up").labelStyle(.titleAndIcon)
         }
         .glassButtonStyle(prominent: true)
-        .disabled(!project.canExport && !project.isExporting)
-        .allowsHitTesting(!project.isExporting)
+        .disabled(!project.canExport)
         .help("导出为锁屏壁纸（⌘E）")
     }
 }
@@ -145,9 +157,11 @@ private struct DropHighlight: View {
     }
 }
 
-private struct FinishedExport: Identifiable {
+/// One run of the export sheet. `baseline` is `exportCount` when it started: only a count above it means this run's
+/// package is done, so a wait for the plan never shows the previous run's `lastExport`.
+private struct ExportRun: Identifiable {
     let id = UUID()
-    let result: BuildResult
+    let baseline: Int
 }
 
 /// The source file as the window's document: proxy icon in the title, ⌘-click for its folder.
@@ -261,10 +275,24 @@ private struct Editor: View {
                 stage
                     .padding(.horizontal, 40)
                     .padding(.top, 60)
-                TrimBar(project: project)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 20)
-                    .disabled(project.isExporting)
+                    // over the lock screen's foot, clear of its date and clock
+                    .overlay(alignment: .bottom) {
+                        if project.viewMode == .lockScreen, let t = project.previewTime { previewBadge(t).padding(.bottom, 12) }
+                    }
+                // both in one panel, the other one hidden: the panel, and so the canvas, keep their size across views
+                let lock = project.viewMode == .lockScreen
+                ZStack {
+                    TrimBar(project: project)
+                        .opacity(lock ? 1 : 0).allowsHitTesting(lock).accessibilityHidden(!lock)
+                    SourceTrimBar(project: project)
+                        .opacity(lock ? 0 : 1).allowsHitTesting(!lock).accessibilityHidden(lock)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .glassPanel(cornerRadius: 22)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 20)
+                .disabled(project.isExporting)
             }
         }
         .overlay(alignment: .top) { header }
@@ -274,17 +302,22 @@ private struct Editor: View {
         .focused($focused)
         .onAppear { focused = true }
         .onTapGesture { focused = true }
-        .onChange(of: project.rangeStart) { _, _ in focused = true }
-        .onChange(of: project.rangeEnd) { _, _ in focused = true }
-        .onChange(of: project.viewMode) { _, _ in focused = true }
+        // the preview lasts until the next action (anything that moves the stretch, another view)
+        .onChange(of: project.clip) { _, _ in focused = true; project.endPreview() }
+        .onChange(of: project.viewMode) { _, mode in focused = true; if mode != .lockScreen { project.endPreview() } }
         .onKeyPress(.space) {
             if project.viewMode == .lockScreen { project.wake() } else { project.togglePlay() }
             return .handled
         }
-        .onKeyPress(.leftArrow) { project.viewMode = .source; project.step(frames: -1); return .handled }
-        .onKeyPress(.rightArrow) { project.viewMode = .source; project.step(frames: 1); return .handled }
+        .onKeyPress(.escape) {
+            guard project.previewTime != nil else { return .ignored }
+            project.endPreview()
+            return .handled
+        }
+        .onKeyPress(.leftArrow) { project.stepFrame(-1); return .handled }
+        .onKeyPress(.rightArrow) { project.stepFrame(1); return .handled }
         .onKeyPress(characters: CharacterSet(charactersIn: "iIoO"), phases: .down) { press in
-            if press.characters.lowercased() == "i" { project.setStartToPlayhead() } else { project.setEndToPlayhead() }
+            if press.characters.lowercased() == "i" { project.markIn() } else { project.markOut() }
             return .handled
         }
     }
@@ -293,7 +326,7 @@ private struct Editor: View {
     private var header: some View {
         VStack(spacing: 10) {
             ViewModeSwitch(selection: viewMode)
-                .help("在锁屏预览和原始视频之间切换（⌘1、⌘2）")
+                .help("在视频和壁纸之间切换（⌘1、⌘2）")
             if let reason = project.blockedReason {
                 Label(reason, systemImage: "xmark.octagon.fill")
                     .font(.callout).foregroundStyle(.red)
@@ -303,6 +336,20 @@ private struct Editor: View {
         }
         .padding(.top, 12)
         .padding(.horizontal, 30)
+    }
+
+    /// Says the lock screen shows one frame, not the wallpaper, and how to go back.
+    private func previewBadge(_ t: Double) -> some View {
+        HStack(spacing: 10) {
+            Label("预览 " + Project.clock(t), systemImage: "eye").monospacedDigit()
+            Button("回到动画") { project.wake() }
+                .controlSize(.small)
+                .help("播放锁屏动画（空格键）")
+        }
+        .font(.callout)
+        .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 6)
+        .glassPanel(cornerRadius: 16)
+        .transition(.opacity)
     }
 
     @ViewBuilder private var stage: some View {
@@ -329,6 +376,8 @@ private struct Editor: View {
                             // 了一遍」); the new one then plays once
                             holdOnCover: project.isScrubbing || !project.planIsCurrent,
                             showsHoverHint: !SnapshotHook.scripted)
+                    // a click on the lock screen ends a preview: the animation plays again
+                    .simultaneousGesture(TapGesture().onEnded { project.endPreview() })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .opacity(project.phase == .planning && project.scrubFrame == nil ? 0.55 : 1)
                     .animation(.easeOut(duration: 0.2), value: project.phase == .planning)
@@ -356,16 +405,18 @@ private struct SourceStage: View {
             let fit = fitted(size, in: CGSize(width: geo.size.width - 24, height: geo.size.height - 24))
             ZStack(alignment: .topLeading) {
                 if let player = project.player {
-                    PlayerView(player: player)
-                        .overlay {
+                    // one layer per player, found by the player it shows. A layer handed another player before its first
+                    // picture never shows the new one's: 12-02 「拖动时间轴预览会黑」, the editing copy taking over right
+                    // after opening (it was cached). The original keeps its layer, and its picture, on top of the copy's.
+                    ZStack {
+                        ForEach([player, project.exactPlayer].compactMap { $0 }, id: \.self) { shown in
                             // the original's exact frame while the picture rests (the copy keeps 30 frames a second)
-                            if let exact = project.exactPlayer {
-                                PlayerView(player: exact).opacity(project.exactShown ? 1 : 0)
-                            }
+                            PlayerView(player: shown).opacity(shown === player || project.exactShown ? 1 : 0)
                         }
-                        .frame(width: fit.width, height: fit.height)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .shadow(color: .black.opacity(0.5), radius: 20, y: 8)
+                    }
+                    .frame(width: fit.width, height: fit.height)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .shadow(color: .black.opacity(0.5), radius: 20, y: 8)
                 }
                 framing(fit: fit)
             }
@@ -749,9 +800,11 @@ private struct Sidebar: View {
             }
 
             Section {
-                if let verdict = project.verdict, let report = project.report {
-                    // dimmed while it may still change: a new plan, or the automatic start still settling
-                    let pending = project.phase == .planning || project.startIsSettling
+                if let verdict = project.verdict, project.report != nil {
+                    DirectionPicker(project: project)
+                        .padding(.vertical, 4)
+                    // dimmed while a new plan is on its way
+                    let pending = project.phase == .planning
                     VerdictHeader(verdict: verdict)
                         .padding(.vertical, 4)
                         .opacity(pending ? 0.45 : 1)
@@ -759,10 +812,9 @@ private struct Sidebar: View {
                             if pending { ProgressView().controlSize(.small).padding(.top, 4) }
                         }
                         .animation(.easeOut(duration: 0.15), value: pending)
-                    Text(project.startIsSettling ? "正在找最顺的起点…"
-                                                 : String(format: "封面前 %.1f 秒 · %.1f× 快放", project.span, project.speedUp))
+                    Text(String(format: "%@ %.1f 秒 · %.1f× 快放", project.startSide, project.span, project.speedUp))
                         .font(.callout).monospacedDigit().foregroundStyle(.secondary)
-                    if !project.startIsAuto, project.smoothStart != nil { smoothestRow }
+                    searchRow
                     if let notice = project.notice {
                         Text(notice).font(.caption).foregroundStyle(.secondary)
                     }
@@ -833,7 +885,7 @@ private struct Sidebar: View {
     private var howItWorks: String {
         """
         唤醒\(project.preset.deviceName)时，锁屏用约 0.75 秒把这 10 帧先快后慢播一遍，停在封面上。
-        10 帧从起点到封面均匀取，所以起点在封面前 X 秒就是 X ÷ 0.75 倍快放：慢的画面像延时摄影，快的画面会跳动。
+        10 帧从起点到封面均匀取，所以起点离封面 X 秒就是 X ÷ 0.75 倍快放：慢的画面像延时摄影，快的画面会跳动。倒放时起点在封面后面，倒着播回封面。
         预览只模拟动画，实际效果以设备为准。
         """
     }
@@ -842,9 +894,26 @@ private struct Sidebar: View {
         Label(p.name, systemImage: p.symbol).tag(p)
     }
 
-    private var smoothestRow: some View {
-        Button("回到最顺的起点", systemImage: "arrow.uturn.backward") { project.useSmoothestStart() }
-            .help("起点回到绿色标记，之后换封面时起点会跟着找最远还顺的地方")
+    /// Finding the smoothest start is asked for, never automatic (user 12-01 「改成按钮」).
+    @ViewBuilder private var searchRow: some View {
+        if project.searching != nil {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("正在找最顺的起点…").foregroundStyle(.secondary)
+                Spacer()
+                Button("停止") { project.cancelSearch() }.controlSize(.small)
+            }
+        } else if project.isAtSmoothStart {
+            Label("已是最顺的起点", systemImage: "checkmark").foregroundStyle(.secondary)
+        } else {
+            let found = project.smoothStart != nil
+            Button(found ? "回到最顺的起点" : "找最顺的起点",
+                   systemImage: found ? "arrow.uturn.backward" : "sparkle.magnifyingglass") { project.findSmoothestStart() }
+                .help(found ? "起点回到这个封面最顺的位置" : "量封面起 20 秒：起点移到还顺的最远处，时间轴下出现颜色条。长的 4K 视频要十几到几十秒")
+        }
+        if let why = project.searchFailed {
+            Label(why, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+        }
     }
 
     private func failedRow(_ why: String) -> some View {
@@ -856,64 +925,56 @@ private struct Sidebar: View {
     }
 }
 
-/// After an export: what to do next, in order, with the one step the Mac can do as a button.
-private struct ExportDoneSheet: View {
+/// The engine reports its progress in English (`WallpaperBuilder.build`'s `progress`, shown by the CLI as is); the sheet
+/// says the same in Chinese. What it does not know is just "处理中".
+private func exportStepText(_ step: String?) -> String {
+    let known: [(prefix: String, text: String)] = [
+        ("准备中", "准备中"),                         // `Project.export`'s own first step, already Chinese
+        ("decoding", "正在读取画面"),
+        ("reframing", "正在调整构图和色彩"),
+        ("encoding", "正在编码视频"),
+        ("video at", "视频偏大，正在压缩"),            // re-encoding under the bitrate / frame-size cap
+        ("writing", "正在写入实况信息"),
+        ("checking", "正在检查做好的壁纸"),
+    ]
+    guard let step else { return "准备中" }              // the plan is still being waited for
+    return known.first { step.hasPrefix($0.prefix) }?.text ?? "处理中"
+}
+
+/// The export, start to end, in one sheet: what is happening while the package is made, then what to do next, in
+/// order, with the one step the Mac can do as a button. Both are laid out on top of each other and only their
+/// opacity changes, so the sheet is as big as the larger one from the start and does not jump when it turns over.
+private struct ExportSheet: View {
     let project: Project
-    let result: BuildResult
+    /// `exportCount` when this run began; the package is this run's once the count is above it.
+    let baseline: Int
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var problem: String?
+    /// The last step the engine reported: `exportStep` is nil again by the time the progress fades out.
+    @State private var stepText = "准备中"
+
+    private var result: BuildResult? { project.exportCount > baseline ? project.lastExport : nil }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 14) {
-                // what was made, not a generic check: the cover as the device will show it
-                if let cover = project.frames.last {
-                    let h: CGFloat = project.aspect > 1 ? 54 : 76
-                    Image(decorative: cover, scale: 1).resizable()
-                        .frame(width: h * CGFloat(project.aspect), height: h)
-                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(.white.opacity(0.25)))
-                        .overlay(alignment: .bottomTrailing) {
-                            Image(systemName: "checkmark.circle.fill").font(.system(size: 18))
-                                .symbolRenderingMode(.palette).foregroundStyle(.white, .green)
-                                .offset(x: 6, y: 6)
-                        }
-                        .accessibilityHidden(true)
-                } else {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 34)).foregroundStyle(.green)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("壁纸做好了").font(.title2.weight(.semibold))
-                    Text(result.packageURL.lastPathComponent).font(.callout).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                }
-            }
-            VStack(alignment: .leading, spacing: 14) {
-                step(1, "发送到 \(project.preset.deviceName)", detail: nil) {
-                    HStack(spacing: 8) {
-                        Button("隔空投送…", systemImage: "dot.radiowaves.up.forward") { problem = project.airDrop(result.packageURL) }
-                            .buttonStyle(.borderedProminent)
-                            .keyboardShortcut(.defaultAction)
-                            .help("\(project.preset.deviceName) 接受后，壁纸会存入「照片」")
-                        Button("添加到「照片」", systemImage: "photo.badge.plus") { problem = project.addToPhotos(result.packageURL) }
-                            .help("开启了 iCloud 照片时，会同步到 \(project.preset.deviceName)")
-                    }
-                }
-                step(2, "在 \(project.preset.deviceName) 上设为壁纸", detail: "照片 › 分享 › 用作壁纸，打开左下角的「实况」")
-            }
-            HStack {
-                Button("存储到…", systemImage: "square.and.arrow.down") { saveWallpaperPanel(project) { problem = $0 } }
-                    .help("把壁纸存成文件。做好的壁纸先放在临时文件夹，不存也不占磁盘")
-                if let saved = project.savedFile {
-                    Button("已存储 · 在访达中显示", systemImage: "checkmark.circle") { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
-                        .help(saved.path)
-                }
-                Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
+        let done = result != nil
+        ZStack {
+            doneContent
+                .opacity(done ? 1 : 0)
+                .disabled(!done)                       // out of sight, it takes no Return or Esc either
+                .allowsHitTesting(done)
+                .accessibilityHidden(!done)
+            progressContent
+                .opacity(done ? 0 : 1)
+                .allowsHitTesting(!done)               // opacity 0 still takes clicks, and this layer is on top of the buttons
+                .accessibilityHidden(done)
         }
-        .padding(24)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: done)
         .frame(width: 440)
+        .interactiveDismissDisabled(!done)             // no way out while it is being made, and no cancel button
+        .onChange(of: project.exportStep, initial: true) { _, step in
+            if let step { stepText = exportStepText(step) }
+        }
         .alert("无法完成操作", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
             Button("好") {}
         } message: {
@@ -921,19 +982,110 @@ private struct ExportDoneSheet: View {
         }
     }
 
-    private func step(_ n: Int, _ title: String, detail: String?) -> some View {
-        step(n, title, detail: detail) { EmptyView() }
+    // MARK: while it is made
+
+    private var progressContent: some View {
+        VStack(spacing: 18) {
+            cover(height: project.aspect > 1 ? 80 : 112, done: false)
+            VStack(spacing: 4) {
+                Text("正在做壁纸").font(.title2.weight(.semibold))
+                Text(stepText).font(.callout).foregroundStyle(.secondary)
+            }
+            ProgressView().progressViewStyle(.linear).frame(width: 240)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
     }
 
-    private func step<Accessory: View>(_ n: Int, _ title: String, detail: String?, @ViewBuilder accessory: () -> Accessory) -> some View {
+    // MARK: when it is done
+
+    private var doneContent: some View {
+        let package = result?.packageURL
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(spacing: 14) {
+                    cover(height: project.aspect > 1 ? 54 : 76, done: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("壁纸做好了").font(.title2.weight(.semibold))
+                        Text(package?.lastPathComponent ?? " ").font(.callout).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 16) {
+                    step(1, "发送到 \(project.preset.deviceName)", detail: nil) {
+                        HStack(spacing: 8) {
+                            Button("隔空投送…", systemImage: "dot.radiowaves.up.forward") {
+                                if let package { problem = project.airDrop(package) }
+                            }
+                            .glassButtonStyle(prominent: true)
+                            .keyboardShortcut(.defaultAction)
+                            .help("\(project.preset.deviceName) 接受后，壁纸会存入「照片」")
+                            Button("添加到「照片」", systemImage: "photo.badge.plus") {
+                                if let package { problem = project.addToPhotos(package) }
+                            }
+                            .glassButtonStyle()
+                            .help("开启了 iCloud 照片时，会同步到 \(project.preset.deviceName)")
+                        }
+                        .controlSize(.large)
+                    }
+                    step(2, "在 \(project.preset.deviceName) 上设为壁纸", detail: "照片 › 分享 › 用作壁纸，打开左下角的「实况」")
+                }
+            }
+            .padding(24)
+            Divider()
+            HStack(spacing: 8) {
+                Button("存储到…", systemImage: "square.and.arrow.down") { saveWallpaperPanel(project) { problem = $0 } }
+                    .glassButtonStyle()
+                    .help("把壁纸存成文件。做好的壁纸先放在临时文件夹，不存也不占磁盘")
+                if package != nil, let saved = project.savedFile {
+                    Button("已存储 · 在访达中显示", systemImage: "checkmark.circle") { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
+                        .glassButtonStyle()
+                        .help(saved.path)
+                }
+                Spacer()
+                Button("完成") { dismiss() }
+                    .glassButtonStyle()
+                    .keyboardShortcut(.cancelAction)
+            }
+            .controlSize(.large)                       // large glass buttons are capsules, like the ones above them
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
+        }
+    }
+
+    /// The cover as the device will show it: what was made, not a generic icon.
+    @ViewBuilder private func cover(height h: CGFloat, done: Bool) -> some View {
+        if let cover = project.frames.last {
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            Image(decorative: cover, scale: 1).resizable()
+                .frame(width: h * CGFloat(project.aspect), height: h)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(.white.opacity(0.25)))
+                .overlay(alignment: .bottomTrailing) {
+                    if done {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 18))
+                            .symbolRenderingMode(.palette).foregroundStyle(.white, .green)
+                            .offset(x: 6, y: 6)
+                    }
+                }
+                .accessibilityHidden(true)
+        } else if done {
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 34)).foregroundStyle(.green)
+        } else {
+            ProgressView().controlSize(.large).frame(height: h)
+        }
+    }
+
+    private func step<Accessory: View>(_ n: Int, _ title: String, detail: String?, @ViewBuilder accessory: () -> Accessory = { EmptyView() }) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text("\(n)").font(.callout.weight(.bold)).monospacedDigit()
                 .frame(width: 24, height: 24)
                 .background(Color.accentColor.opacity(0.25), in: Circle())
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.headline)
+                Text(title).font(.headline).frame(minHeight: 24, alignment: .leading)
                 if let detail { Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                accessory().padding(.top, 2)
+                accessory()
             }
         }
     }

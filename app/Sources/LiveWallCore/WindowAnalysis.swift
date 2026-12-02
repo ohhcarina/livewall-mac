@@ -90,7 +90,8 @@ public enum WindowAnalysis {
         return ((0..<(w * h)).map { i in (Float(t.pixels[i * 4]) + Float(t.pixels[i * 4 + 1]) + Float(t.pixels[i * 4 + 2])) / (3 * 257) }, h)
     }
 
-    /// - Parameter frames: the animation window in order, the last one being the cover frame (normally 11 frames).
+    /// - Parameter frames: the animation window in PLAYBACK order, the last one being the cover frame (normally 11
+    ///   frames). A reverse window (`PlayDirection`) comes latest source frame first; nothing here looks at source time.
     public static func analyze(frames: [RGB16Image]) throws -> WindowReport {
         guard frames.count >= 2 else { throw EngineError.invalid("need at least two frames") }
         let w = thumbnailWidth
